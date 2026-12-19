@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     globals: true,
     environment: "node",
+    include: ["server/__tests__/production_features.test.ts"],
   },
   resolve: {
     alias: {

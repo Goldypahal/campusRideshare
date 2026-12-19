@@ -3,19 +3,23 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { VerificationBadge } from "@/components/safety/verification-badge";
-import { MapPin, Clock, DollarSign, Car, Star, MessageCircle, ArrowRight, Repeat } from "lucide-react";
+import { SmartMatchBadge } from "@/components/SmartMatchBadge";
+import { Clock, DollarSign, Car, Star, MessageCircle, Repeat } from "lucide-react";
 import { RideWithDriver } from "@/lib/matching";
 
 interface RideCardProps {
   ride: RideWithDriver & { matchPercentage?: number };
   onRequestRide: (rideId: string) => void;
-  onSendMessage: (driverId: string) => void;
+  onSendMessage: (driverId: string, rideId: string) => void;
   currentUserId?: string;
 }
 
 export default function RideCard({ ride, onRequestRide, onSendMessage, currentUserId }: RideCardProps) {
-  const isOwnRide = currentUserId === ride.driver.id;
-  
+  const driver = ride.driver;
+  const driverName = driver?.fullName || "Campus Driver";
+  const isOwnRide = Boolean(currentUserId && driver?.id && currentUserId === driver.id);
+  const driverRating = driver?.rating ?? 0;
+
   const getMatchBadgeStyle = (percentage: number) => {
     if (percentage >= 90) return "bg-primary text-primary-foreground";
     if (percentage >= 75) return "bg-emerald-600 text-white";
@@ -24,9 +28,9 @@ export default function RideCard({ ride, onRequestRide, onSendMessage, currentUs
 
   const formatTime = (time: string) => {
     try {
-      const [hours, minutes] = time.split(':');
-      const hour = parseInt(hours);
-      const ampm = hour >= 12 ? 'PM' : 'AM';
+      const [hours, minutes] = time.split(":");
+      const hour = parseInt(hours, 10);
+      const ampm = hour >= 12 ? "PM" : "AM";
       const displayHour = hour % 12 || 12;
       return `${displayHour}:${minutes} ${ampm}`;
     } catch {
@@ -39,62 +43,75 @@ export default function RideCard({ ride, onRequestRide, onSendMessage, currentUs
     const rideDate = new Date(date);
     const tomorrow = new Date(today);
     tomorrow.setDate(tomorrow.getDate() + 1);
-    
+
     if (rideDate.toDateString() === today.toDateString()) {
       return "Today";
     } else if (rideDate.toDateString() === tomorrow.toDateString()) {
       return "Tomorrow";
     } else {
-      return rideDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      return Number.isNaN(rideDate.getTime())
+        ? date
+        : rideDate.toLocaleDateString("en-US", { month: "short", day: "numeric" });
     }
   };
 
   return (
-    <Card className="rounded-2xl border border-border bg-card shadow-sm hover:border-primary/50 transition-all" data-testid={`card-ride-${ride.id}`}>
+    <Card
+      className="rounded-2xl border border-border bg-card shadow-sm hover:border-primary/50 transition-all"
+      data-testid={`card-ride-${ride.id}`}
+    >
       <CardContent className="p-6 space-y-4">
-        
         {/* Header: Driver Info & Match Score */}
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center space-x-3.5">
             <Avatar className="w-12 h-12 border-2 border-primary/20">
               <AvatarFallback className="bg-primary/10 text-primary font-bold">
-                {ride.driver.fullName.split(' ').map(n => n[0]).join('')}
+                {driverName
+                  .split(" ")
+                  .map((n) => n[0])
+                  .join("")
+                  .slice(0, 2)}
               </AvatarFallback>
             </Avatar>
             <div>
               <div className="flex items-center space-x-2">
                 <h4 className="font-serif text-lg font-bold text-foreground" data-testid={`text-driver-name-${ride.id}`}>
-                  {ride.driver.fullName}
+                  {driverName}
                 </h4>
-                <VerificationBadge isVerified={ride.driver.isVerified ?? true} size="sm" showText={false} />
+                <VerificationBadge isVerified={Boolean(driver?.isVerified)} size="sm" showText={false} />
               </div>
               <p className="text-xs text-muted-foreground" data-testid={`text-driver-info-${ride.id}`}>
-                {ride.driver.academicYear} • {ride.driver.major}
+                {driver ? `${driver.academicYear} • ${driver.major}` : "University Student"}
               </p>
               <div className="flex items-center space-x-1.5 mt-1">
                 <div className="flex text-amber-500">
                   {[...Array(5)].map((_, i) => (
-                    <Star 
-                      key={i} 
-                      className={`h-3 w-3 ${i < Math.floor(ride.driver.rating || 5) ? 'fill-current' : ''}`} 
+                    <Star
+                      key={i}
+                      className={`h-3 w-3 ${driverRating > 0 && i < Math.floor(driverRating) ? "fill-current" : ""}`}
                     />
                   ))}
                 </div>
                 <span className="text-xs text-muted-foreground" data-testid={`text-driver-rating-${ride.id}`}>
-                  {(ride.driver.rating || 5).toFixed(1)} ({ride.driver.totalRides || 0} rides)
+                  {driverRating > 0
+                    ? `${driverRating.toFixed(1)} (${driver?.totalRides || 0} reviews)`
+                    : `New (${driver?.totalRides || 0} rides)`}
                 </span>
               </div>
             </div>
           </div>
 
           <div className="text-right flex flex-col items-end gap-1">
-            {ride.matchPercentage && (
-              <Badge className={`${getMatchBadgeStyle(ride.matchPercentage)} px-3 py-1 font-semibold text-xs rounded-full`} data-testid={`badge-match-${ride.id}`}>
+            {ride.matchPercentage !== undefined && (
+              <Badge
+                className={`${getMatchBadgeStyle(ride.matchPercentage)} px-3 py-1 font-semibold text-xs rounded-full`}
+                data-testid={`badge-match-${ride.id}`}
+              >
                 {ride.matchPercentage}% Match
               </Badge>
             )}
             <span className="text-xs text-muted-foreground font-medium" data-testid={`text-seats-${ride.id}`}>
-              {ride.availableSeats} seat{ride.availableSeats > 1 ? 's' : ''} left
+              {ride.availableSeats} seat{ride.availableSeats === 1 ? "" : "s"} left
             </span>
           </div>
         </div>
@@ -110,20 +127,31 @@ export default function RideCard({ ride, onRequestRide, onSendMessage, currentUs
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <span className="text-xs text-muted-foreground uppercase font-semibold">From</span>
-                <span className="font-serif font-bold text-foreground" data-testid={`text-origin-${ride.id}`}>{ride.origin}</span>
+                <span className="font-serif font-bold text-foreground" data-testid={`text-origin-${ride.id}`}>
+                  {ride.origin}
+                </span>
               </div>
               <div className="flex items-center gap-2">
                 <span className="text-xs text-muted-foreground uppercase font-semibold">To</span>
-                <span className="font-serif font-bold text-foreground" data-testid={`text-destination-${ride.id}`}>{ride.destination}</span>
+                <span className="font-serif font-bold text-foreground" data-testid={`text-destination-${ride.id}`}>
+                  {ride.destination}
+                </span>
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2 text-xs font-medium text-foreground bg-background px-3 py-2 rounded-lg border border-border/80 self-start sm:self-auto">
             <Clock className="w-3.5 h-3.5 text-primary" />
-            <span data-testid={`text-time-${ride.id}`}>{formatDate(ride.date)}, {formatTime(ride.time)}</span>
+            <span data-testid={`text-time-${ride.id}`}>
+              {formatDate(ride.date)}, {formatTime(ride.time)}
+            </span>
           </div>
         </div>
+
+        {/* Smart Match Breakdown (when returned by smart-matches) */}
+        {ride.matchBreakdown && ride.matchBreakdown.reasons?.length > 0 && (
+          <SmartMatchBadge matchPercentage={ride.matchPercentage ?? ride.matchBreakdown.totalScore} breakdown={ride.matchBreakdown} />
+        )}
 
         {/* Footer: Price, Vehicle & Actions */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
@@ -140,31 +168,37 @@ export default function RideCard({ ride, onRequestRide, onSendMessage, currentUs
               </div>
             )}
             {ride.isRecurring && (
-              <Badge variant="outline" className="text-[10px] bg-emerald-500/10 text-emerald-700 border-emerald-500/30 flex items-center gap-1">
-                <Repeat className="w-3 h-3" /> {ride.recurrencePattern || 'Recurring'}
+              <Badge
+                variant="outline"
+                className="text-[10px] bg-emerald-500/10 text-emerald-700 border-emerald-500/30 flex items-center gap-1"
+              >
+                <Repeat className="w-3 h-3" /> {ride.recurrencePattern || "Recurring"}
               </Badge>
             )}
           </div>
 
           {!isOwnRide && (
             <div className="flex items-center gap-2">
-              <Button 
-                variant="outline" 
-                size="sm" 
-                onClick={() => onSendMessage(ride.driver.id)}
-                data-testid={`button-message-${ride.id}`}
-                className="gap-1 text-xs"
-              >
-                <MessageCircle className="h-3.5 w-3.5" />
-                Message
-              </Button>
-              <Button 
-                size="sm" 
+              {driver?.id && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onSendMessage(driver.id, ride.id)}
+                  data-testid={`button-message-${ride.id}`}
+                  className="gap-1 text-xs"
+                >
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  Message
+                </Button>
+              )}
+              <Button
+                size="sm"
+                disabled={ride.availableSeats <= 0}
                 onClick={() => onRequestRide(ride.id)}
                 data-testid={`button-request-${ride.id}`}
                 className="gap-1 text-xs font-semibold"
               >
-                Request Ride
+                {ride.availableSeats <= 0 ? "Full" : "Request Ride"}
               </Button>
             </div>
           )}

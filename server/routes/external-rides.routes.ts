@@ -8,28 +8,20 @@ import {
 } from "../services/external-rides";
 import { storage } from "../storage";
 import { logTelemetryEvent } from "../services/telemetry.service";
+import { redisService } from "../services/redis.service";
 import { NotFoundError } from "../errors";
 import { env } from "../env";
 
 const router = Router();
 
-// In-memory rate limiter: max 20 handoffs per user per 10 minutes
-const handoffRateMap = new Map<string, { count: number; resetTime: number }>();
-function handoffRateLimiter(req: AuthRequest, res: Response, next: NextFunction) {
+// Redis-backed distributed rate limiter: max 20 handoffs per user per 10 minutes
+async function handoffRateLimiter(req: AuthRequest, res: Response, next: NextFunction) {
   const userId = req.user?.id;
   if (!userId) return next();
 
-  const now = Date.now();
-  const windowMs = 10 * 60 * 1000;
-  const maxHandoffs = 20;
-
-  const record = handoffRateMap.get(userId);
-  if (!record || now > record.resetTime) {
-    handoffRateMap.set(userId, { count: 1, resetTime: now + windowMs });
-    return next();
-  }
-
-  if (record.count >= maxHandoffs) {
+  const result = await redisService.consumeRateLimit("handoff", userId, 20, 10 * 60 * 1000);
+  res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+  if (!result.allowed) {
     return res.status(429).json({
       type: "urn:problem:rate-limited",
       title: "Rate Limit Exceeded",
@@ -38,8 +30,6 @@ function handoffRateLimiter(req: AuthRequest, res: Response, next: NextFunction)
       message: "External ride handoff rate limit exceeded. Please wait a moment before requesting more external rides.",
     });
   }
-
-  record.count += 1;
   next();
 }
 

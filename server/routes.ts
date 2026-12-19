@@ -1,10 +1,9 @@
 import type { Express, Request, Response, NextFunction } from "express";
 import { createServer, type Server } from "http";
 import { WebSocketServer, WebSocket } from "ws";
-import jwt from "jsonwebtoken";
-import { env } from "./env";
+import cookieParser from "cookie-parser";
 import { storage } from "./storage";
-import authRouter, { validateWsTicket } from "./routes/auth.routes";
+import authRouter, { validateWsTicket, verifyAccessToken } from "./routes/auth.routes";
 import adminRouter from "./routes/admin.routes";
 import userRouter from "./routes/user.routes";
 import rideRouter from "./routes/ride.routes";
@@ -13,9 +12,15 @@ import messageRouter from "./routes/message.routes";
 import ratingRouter from "./routes/rating.routes";
 import safetyRouter from "./routes/safety.routes";
 import externalRidesRouter from "./routes/external-rides.routes";
+import verificationRouter from "./routes/verification.routes";
+import paymentRouter from "./routes/payment.routes";
+import privacyRouter from "./routes/privacy.routes";
+import { hasPermission } from "./services/rbac.service";
+import { redisService, type DistributedWsEnvelope } from "./services/redis.service";
+import { randomUUID } from "node:crypto";
+import { metrics, metricsHandler } from "./services/observability.service";
+import { emitStructuredLog } from "./services/logger.service";
 import { errorHandler } from "./errors";
-
-const JWT_SECRET = env.JWT_SECRET;
 
 // -------------------- Security Headers --------------------
 const securityHeaders = (_req: Request, res: Response, next: NextFunction) => {
@@ -23,11 +28,22 @@ const securityHeaders = (_req: Request, res: Response, next: NextFunction) => {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("X-XSS-Protection", "1; mode=block");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss: https:;"
+  );
   next();
 };
 
 export async function registerRoutes(app: Express): Promise<Server> {
   app.use(securityHeaders);
+  app.use(cookieParser());
+
+  // Initialize Redis pool & pub/sub (gracefully degrades to local mode if REDIS_URL is absent)
+  await redisService.init();
+
+  // Prometheus Metrics Endpoint (WS10)
+  app.get("/metrics", metricsHandler);
 
   // Mount Domain Routers
   app.use("/api/auth", authRouter);
@@ -38,20 +54,23 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.use("/api/ride-requests", requestRouter);
   app.use("/api/messages", messageRouter);
   app.use("/api/ratings", ratingRouter);
-  app.use("/api", ratingRouter); // Backward compatibility
+  app.use("/api", ratingRouter);
   app.use("/api/safety", safetyRouter);
-  app.use("/api", safetyRouter); // Backward compatibility for /api/sos
+  app.use("/api", safetyRouter);
   app.use("/api/external-rides", externalRidesRouter);
+  app.use("/api/verification", verificationRouter);
+  app.use("/api/payments", paymentRouter);
+  app.use("/api/privacy", privacyRouter);
 
-  // Central RFC 7807 Problem+JSON Error Handler (Finding 14)
+  // Central RFC 7807 Problem+JSON Error Handler
   app.use(errorHandler);
 
-  // -------------------- HARDENED AUTHENTICATED WEBSOCKET SERVER --------------------
+  // -------------------- HARDENED DISTRIBUTED WEBSOCKET SERVER --------------------
   const httpServer = createServer(app);
   const wss = new WebSocketServer({ server: httpServer, path: "/ws" });
 
   wss.on("error", (err) => {
-    console.warn("WSS server warning:", err.message);
+    emitStructuredLog("WARN", "ws.server_warning", { error: err.message });
   });
 
   interface AuthenticatedSocket extends WebSocket {
@@ -62,11 +81,48 @@ export async function registerRoutes(app: Express): Promise<Server> {
     lastMsgReset?: number;
   }
 
+  const routeInstanceId = randomUUID();
   const userSockets = new Map<string, Set<AuthenticatedSocket>>();
   const rideSockets = new Map<string, Set<AuthenticatedSocket>>();
   const incidentSockets = new Set<AuthenticatedSocket>();
 
-  // Heartbeat ping interval: detect disconnected clients and clean up memory
+  function syncResponderMetrics() {
+    metrics.wsConnectionsActive.set(wss.clients.size);
+    redisService.setInstanceResponderCount(incidentSockets.size).catch(() => {});
+  }
+
+  function deliverLocalEnvelope(envelope: DistributedWsEnvelope) {
+    try {
+      const raw = JSON.stringify(envelope.event);
+      if (envelope.target === "user" && envelope.targetId) {
+        userSockets.get(envelope.targetId)?.forEach((c) => {
+          if (c.readyState === WebSocket.OPEN) c.send(raw);
+        });
+      } else if (envelope.target === "ride" && envelope.targetId) {
+        rideSockets.get(envelope.targetId)?.forEach((c) => {
+          if (c.readyState === WebSocket.OPEN) c.send(raw);
+        });
+      } else if (envelope.target === "incidents") {
+        incidentSockets.forEach((c) => {
+          if (c.readyState === WebSocket.OPEN) c.send(raw);
+        });
+      } else if (envelope.target === "public") {
+        wss.clients.forEach((c) => {
+          const sock = c as AuthenticatedSocket;
+          if (sock.userId && sock.readyState === WebSocket.OPEN) sock.send(raw);
+        });
+      }
+    } catch (e: any) {
+      emitStructuredLog("ERROR", "ws.local_delivery_error", { error: e?.message });
+    }
+  }
+
+  // Listen to Redis Pub/Sub events emitted by sibling backend instances
+  const unsubscribeRedis = redisService.onWsEvent((envelope) => {
+    if (envelope.originInstanceId === routeInstanceId) return; // Already delivered locally
+    deliverLocalEnvelope(envelope);
+  });
+
   const heartbeatInterval = setInterval(() => {
     wss.clients.forEach((client) => {
       const socket = client as AuthenticatedSocket;
@@ -77,16 +133,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
       socket.isAlive = false;
       socket.ping();
     });
+    syncResponderMetrics();
   }, 30000);
   heartbeatInterval.unref();
 
   httpServer.on("close", () => {
     clearInterval(heartbeatInterval);
+    unsubscribeRedis();
     wss.close();
   });
 
   wss.on("close", () => {
     clearInterval(heartbeatInterval);
+    unsubscribeRedis();
   });
 
   wss.on("connection", (socket: AuthenticatedSocket, req) => {
@@ -100,45 +159,42 @@ export async function registerRoutes(app: Express): Promise<Server> {
     });
 
     socket.on("error", (err) => {
-      console.warn("WS client socket error:", err.message);
+      emitStructuredLog("WARN", "ws.client_error", { error: err.message });
     });
 
-    // 1. Connection-time token extraction & authentication (Tickets or JWT)
-    let authenticatedUserId: string | null = null;
     let authTimeout: NodeJS.Timeout | null = null;
 
-    try {
-      const url = new URL(req.url || "", `http://${req.headers.host || "localhost"}`);
-      const ticket = url.searchParams.get("ticket");
-      const token = url.searchParams.get("token");
+    const authReadyPromise = (async () => {
+      try {
+        const url = new URL(req.url || "", `http://${req.headers.host || "localhost"}`);
+        const ticket = url.searchParams.get("ticket");
+        const token = url.searchParams.get("token");
 
-      if (ticket) {
-        const ticketUserId = validateWsTicket(ticket);
-        if (ticketUserId) {
-          authenticatedUserId = ticketUserId;
-          bindUserSocket(socket, authenticatedUserId);
+        if (ticket) {
+          const ticketUserId = await validateWsTicket(ticket);
+          if (ticketUserId) {
+            bindUserSocket(socket, ticketUserId);
+          }
+        } else if (token) {
+          const decoded = verifyAccessToken(token);
+          bindUserSocket(socket, decoded.id);
         }
-      } else if (token) {
-        const decoded = jwt.verify(token, JWT_SECRET) as { id: string };
-        authenticatedUserId = decoded.id;
-        bindUserSocket(socket, authenticatedUserId);
+      } catch {
+        // Invalid token at connection time; falls back to 3s grace or closes
       }
-    } catch (err: any) {
-      console.warn("WS: Connection token invalid:", err.message);
-    }
 
-    // If no valid auth in URL, give a 3-second grace window for immediate { type: "auth", token/ticket } message
-    if (!authenticatedUserId) {
-      authTimeout = setTimeout(() => {
-        if (!socket.userId) {
-          console.warn("WS: Unauthenticated socket connection timed out, closing (4401)");
-          socket.close(4401, "Authentication required within 3 seconds");
-        }
-      }, 3000);
-    }
+      if (!socket.userId) {
+        authTimeout = setTimeout(() => {
+          if (!socket.userId) {
+            socket.close(4401, "Authentication required within 3 seconds");
+          }
+        }, 3000);
+      }
+    })();
 
     socket.on("message", async (msg) => {
-      // Socket rate limiting: max 30 messages per 10 seconds
+      await authReadyPromise;
+
       const now = Date.now();
       if (now - (socket.lastMsgReset || 0) > 10000) {
         socket.msgCount = 1;
@@ -154,25 +210,22 @@ export async function registerRoutes(app: Express): Promise<Server> {
       try {
         const data = JSON.parse(msg.toString());
 
-        // Handle inline auth ticket or token if not provided in URL
         if (data.type === "auth") {
           if (data.ticket) {
-            const ticketUserId = validateWsTicket(data.ticket);
+            const ticketUserId = await validateWsTicket(data.ticket);
             if (ticketUserId) {
-              authenticatedUserId = ticketUserId;
-              bindUserSocket(socket, authenticatedUserId);
+              bindUserSocket(socket, ticketUserId);
               if (authTimeout) clearTimeout(authTimeout);
-              socket.send(JSON.stringify({ type: "auth_success", userId: authenticatedUserId }));
+              socket.send(JSON.stringify({ type: "auth_success", userId: ticketUserId }));
               return;
             }
           }
           if (data.token) {
             try {
-              const decoded = jwt.verify(data.token, JWT_SECRET) as { id: string };
-              authenticatedUserId = decoded.id;
-              bindUserSocket(socket, authenticatedUserId);
+              const decoded = verifyAccessToken(data.token);
+              bindUserSocket(socket, decoded.id);
               if (authTimeout) clearTimeout(authTimeout);
-              socket.send(JSON.stringify({ type: "auth_success", userId: authenticatedUserId }));
+              socket.send(JSON.stringify({ type: "auth_success", userId: decoded.id }));
             } catch {
               socket.close(4401, "Invalid auth token");
             }
@@ -180,7 +233,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
           }
         }
 
-        // Must be authenticated for any subsequent operations
         if (!socket.userId) {
           socket.send(JSON.stringify({ type: "error", message: "Unauthorized socket" }));
           return;
@@ -191,7 +243,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
           return;
         }
 
-        // Ride room subscription - Gated by participation check (Finding 4)
         if (data.type === "subscribe_ride" && data.rideId) {
           const rideId = String(data.rideId);
           const ride = await storage.getRide(rideId);
@@ -237,11 +288,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
           return;
         }
 
-        // Safety handler channel subscription - Strictly gated on responder/admin role (Finding 3)
         if (data.type === "subscribe_incident_stream") {
           const user = await storage.getUser(socket.userId!);
-          const role = user?.role || "student";
-          if (!["responder", "admin"].includes(role)) {
+          if (!hasPermission(user?.role, "safety:view_active")) {
             socket.send(
               JSON.stringify({
                 type: "error",
@@ -253,10 +302,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
           }
 
           incidentSockets.add(socket);
+          syncResponderMetrics();
           socket.send(JSON.stringify({ type: "subscribed_incident_stream" }));
           return;
         }
-      } catch (err: any) {
+      } catch {
         socket.send(JSON.stringify({ type: "error", message: "Malformed JSON payload" }));
       }
     });
@@ -264,6 +314,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     socket.on("close", () => {
       if (authTimeout) clearTimeout(authTimeout);
       cleanupSocket(socket);
+      syncResponderMetrics();
     });
   });
 
@@ -273,6 +324,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       userSockets.set(userId, new Set());
     }
     userSockets.get(userId)!.add(socket);
+    syncResponderMetrics();
   }
 
   function cleanupSocket(socket: AuthenticatedSocket) {
@@ -293,61 +345,46 @@ export async function registerRoutes(app: Express): Promise<Server> {
     incidentSockets.delete(socket);
   }
 
-  // Targeted event dispatcher: Send directly to specific user
   function sendToUser(userId: string, event: any) {
-    try {
-      const raw = JSON.stringify(event);
-      const sockets = userSockets.get(userId);
-      if (sockets) {
-        sockets.forEach((c) => {
-          if (c.readyState === WebSocket.OPEN) c.send(raw);
-        });
-      }
-    } catch (e) {
-      console.error("WS sendToUser error", e);
-    }
+    const envelope: DistributedWsEnvelope = {
+      originInstanceId: routeInstanceId,
+      target: "user",
+      targetId: userId,
+      event,
+    };
+    deliverLocalEnvelope(envelope);
+    redisService.publishWsEvent({ target: "user", targetId: userId, event }, routeInstanceId).catch(() => {});
   }
 
-  // Targeted event dispatcher: Send to participants subscribed to a specific ride room
   function sendToRide(rideId: string, event: any) {
-    try {
-      const raw = JSON.stringify(event);
-      const sockets = rideSockets.get(rideId);
-      if (sockets) {
-        sockets.forEach((c) => {
-          if (c.readyState === WebSocket.OPEN) c.send(raw);
-        });
-      }
-    } catch (e) {
-      console.error("WS sendToRide error", e);
-    }
+    const envelope: DistributedWsEnvelope = {
+      originInstanceId: routeInstanceId,
+      target: "ride",
+      targetId: rideId,
+      event,
+    };
+    deliverLocalEnvelope(envelope);
+    redisService.publishWsEvent({ target: "ride", targetId: rideId, event }, routeInstanceId).catch(() => {});
   }
 
-  // Targeted event dispatcher: Send to verified emergency/safety incident responders
   function sendToIncidentHandlers(event: any) {
-    try {
-      const raw = JSON.stringify(event);
-      incidentSockets.forEach((c) => {
-        if (c.readyState === WebSocket.OPEN) c.send(raw);
-      });
-    } catch (e) {
-      console.error("WS sendToIncidentHandlers error", e);
-    }
+    const envelope: DistributedWsEnvelope = {
+      originInstanceId: routeInstanceId,
+      target: "incidents",
+      event,
+    };
+    deliverLocalEnvelope(envelope);
+    redisService.publishWsEvent({ target: "incidents", event }, routeInstanceId).catch(() => {});
   }
 
-  // Public system broadcast (only for system notifications)
   function broadcastPublicEvent(event: any) {
-    try {
-      const raw = JSON.stringify(event);
-      wss.clients.forEach((c) => {
-        const sock = c as AuthenticatedSocket;
-        if (sock.userId && sock.readyState === WebSocket.OPEN) {
-          sock.send(raw);
-        }
-      });
-    } catch (e) {
-      console.error("WS broadcastPublicEvent error", e);
-    }
+    const envelope: DistributedWsEnvelope = {
+      originInstanceId: routeInstanceId,
+      target: "public",
+      event,
+    };
+    deliverLocalEnvelope(envelope);
+    redisService.publishWsEvent({ target: "public", event }, routeInstanceId).catch(() => {});
   }
 
   (app as any).sendToUser = sendToUser;

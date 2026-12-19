@@ -5,98 +5,104 @@ import { checkDbConnection } from "./db";
 import { runMigrations } from "./migrate";
 import { storage } from "./storage";
 import { env } from "./env";
-import { randomUUID } from "crypto";
+import { redisService } from "./services/redis.service";
+import { initObservability, observabilityMiddleware, metrics } from "./services/observability.service";
+import { emitStructuredLog } from "./services/logger.service";
+
+initObservability();
 
 const app = express();
-app.use(express.json());
+app.use(
+  express.json({
+    limit: "10mb",
+    verify: (req, _res, buf) => {
+      (req as any).rawBody = buf.toString("utf-8");
+    },
+  })
+);
 app.use(express.urlencoded({ extended: false }));
+app.use(observabilityMiddleware);
 
-// Request ID & Structured Logging Middleware
-app.use((req, res, next) => {
-  const requestId = (req.headers["x-request-id"] as string) || randomUUID();
-  res.setHeader("X-Request-ID", requestId);
-
-  const start = Date.now();
-  const path = req.path;
-
-  res.on("finish", () => {
-    const duration = Date.now() - start;
-    if (path.startsWith("/api") || path === "/health" || path === "/readyz" || path === "/livez") {
-      log(`${req.method} ${path} ${res.statusCode} in ${duration}ms [req:${requestId.slice(0, 8)}]`);
-    }
-  });
-
-  next();
-});
-
-// Liveness & Readiness Probes (WS12)
+// Liveness & Readiness Probes (WS10)
 app.get("/livez", (_req, res) => {
   res.status(200).json({ status: "alive", uptime: process.uptime() });
 });
 
 app.get("/readyz", async (_req, res) => {
-  const isDbConnected = await checkDbConnection();
-  if (isDbConnected || !process.env.DATABASE_URL) {
-    res.status(200).json({ status: "ready", database: isDbConnected });
+  const [isDbConnected, redisHealth] = await Promise.all([
+    checkDbConnection(),
+    redisService.checkHealth(),
+  ]);
+  metrics.dbConnectedGauge.set(isDbConnected ? 1 : 0);
+  metrics.redisConnectedGauge.set(redisHealth.connected ? 1 : 0);
+
+  if (isDbConnected || (env.NODE_ENV !== "production" && !process.env.DATABASE_URL)) {
+    res.status(200).json({ status: "ready", database: isDbConnected, redis: redisHealth });
   } else {
-    res.status(503).json({ status: "unhealthy", database: false });
+    res.status(503).json({ status: "unhealthy", database: false, redis: redisHealth });
   }
 });
 
-// Health Check Endpoints
 const healthHandler = async (_req: Request, res: Response) => {
-  const isDbConnected = await checkDbConnection();
-  const memoryUsage = process.memoryUsage();
-  res.json({
+  const [isDbConnected, redisHealth] = await Promise.all([
+    checkDbConnection(),
+    redisService.checkHealth(),
+  ]);
+  metrics.dbConnectedGauge.set(isDbConnected ? 1 : 0);
+  metrics.redisConnectedGauge.set(redisHealth.connected ? 1 : 0);
+
+  const payload: Record<string, any> = {
     status: "ok",
-    uptime: process.uptime(),
+    uptime: Math.round(process.uptime()),
     timestamp: new Date().toISOString(),
     environment: env.NODE_ENV,
     database: {
       connected: isDbConnected,
       mode: process.env.DATABASE_URL ? "postgresql" : "in-memory-fallback",
     },
-    memory: {
+    redis: redisHealth,
+  };
+  if (env.NODE_ENV !== "production") {
+    const memoryUsage = process.memoryUsage();
+    payload.memory = {
       rssMb: Math.round(memoryUsage.rss / 1024 / 1024),
       heapTotalMb: Math.round(memoryUsage.heapTotal / 1024 / 1024),
       heapUsedMb: Math.round(memoryUsage.heapUsed / 1024 / 1024),
-    },
-  });
+    };
+  }
+  res.json(payload);
 };
 
 app.get("/health", healthHandler);
 app.get("/api/health", healthHandler);
 
 (async () => {
-  // Run pending database migrations on startup if database is configured
   try {
     await runMigrations();
   } catch (err: any) {
-    console.error("Migration execution error:", err.message);
+    emitStructuredLog("ERROR", "startup.migration_failed", { error: err?.message });
   }
 
-  // Bootstrap initial campus administrator if specified in environment
   if (process.env.ADMIN_EMAIL) {
     try {
       const admin = await storage.getUserByEmail(process.env.ADMIN_EMAIL);
-      if (admin && admin.role !== "admin") {
+      if (admin && admin.role !== "admin" && admin.role !== "super_admin") {
         await storage.updateUser(admin.id, { role: "admin", isVerified: true });
-        console.log(`🛡️ Bootstrapped administrator role for: ${admin.email}`);
+        emitStructuredLog("INFO", "startup.admin_bootstrapped", { adminId: admin.id });
       }
     } catch (e: any) {
-      console.warn("Could not check initial admin bootstrap:", e.message);
+      emitStructuredLog("WARN", "startup.admin_bootstrap_skipped", { error: e?.message });
     }
   }
 
   const server = await registerRoutes(app);
 
   if (process.env.NODE_ENV === "development") {
-    // Dynamic import prevents vite from being bundled into production runtime
     try {
       const { setupVite } = await import("./vite");
       await setupVite(app, server);
     } catch (err: any) {
-      console.warn("Vite development server not found, falling back to static files:", err.message);
+      emitStructuredLog("WARN", "startup.vite_fallback", { error: err?.message });
       serveStatic(app);
     }
   } else {

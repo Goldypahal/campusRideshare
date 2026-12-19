@@ -137,13 +137,15 @@ async function runAuthSafetyTests() {
   const activeIncidents = await storage.listActiveIncidents();
   assert.strictEqual(activeIncidents.length, 1, "Should list 1 active incident");
 
-  // Acknowledge incident
+  // Acknowledge incident (must remain in open/active queue until resolved)
   const acknowledged = await storage.updateSafetyIncident(incident.id, {
     status: "acknowledged",
     acknowledgedBy: driver.id,
     acknowledgedAt: new Date(),
   });
   assert.strictEqual(acknowledged?.status, "acknowledged");
+  const openAfterAck = await storage.listActiveIncidents();
+  assert.strictEqual(openAfterAck.length, 1, "Acknowledged incident must remain in active queue until resolved");
 
   // Resolve incident
   const resolved = await storage.updateSafetyIncident(incident.id, {

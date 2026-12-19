@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   postgres:
     image: postgis/postgis:16-3.4
@@ -13,6 +11,10 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U campusride -d campusride_db"]
       interval: 5s
@@ -23,11 +25,15 @@ services:
     image: redis:7-alpine
     container_name: campusride-redis
     restart: unless-stopped
-    command: redis-server --requirepass ${REDIS_PASSWORD:-campusride_secure_redis_pass}
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-campusride_secure_redis_pass}
     ports:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 256M
     healthcheck:
       test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-campusride_secure_redis_pass}", "ping"]
       interval: 5s
@@ -44,9 +50,13 @@ services:
       - "127.0.0.1:${ML_SERVICE_PORT:-8000}:8000"
     environment:
       - PORT=8000
-      - MATCHING_MODEL_TYPE=rf
+      - MATCHING_MODEL_TYPE=xgb
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -66,16 +76,23 @@ services:
         condition: service_started
     ports:
       - "${PORT:-5000}:5000"
+    volumes:
+      - private_uploads:/app/var/private_uploads
     environment:
       NODE_ENV: production
       PORT: 5000
       DATABASE_URL: postgresql://${POSTGRES_USER:-campusride}:${POSTGRES_PASSWORD:-campusride_secure_pass}@postgres:5432/${POSTGRES_DB:-campusride_db}
       REDIS_URL: redis://:${REDIS_PASSWORD:-campusride_secure_redis_pass}@redis:6379
       ML_SERVICE_URL: http://ml-service:8000
-      JWT_SECRET: ${JWT_SECRET:?Error: JWT_SECRET must be explicitly set in your .env}
+      JWT_SECRET: "${JWT_SECRET:?Error_JWT_SECRET_must_be_explicitly_set_in_env}"
       ALLOWED_EMAIL_DOMAINS: edu,ac.in,edu.in
+      E2E_EMAIL_SINK_FILE: ${E2E_EMAIL_SINK_FILE:-}
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:5000/health"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5000/readyz"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -83,3 +100,4 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  private_uploads:

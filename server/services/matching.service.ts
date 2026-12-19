@@ -167,11 +167,12 @@ export function calculateRideMatch(
  */
 export async function rankCandidateRidesML(
   candidates: { ride: Ride; driver: User | null }[],
-  query: MatchQueryParams = {}
+  query: MatchQueryParams = {},
+  user: User | null = null
 ): Promise<SmartMatchResult[]> {
   // First extract baseline features for all candidates
   const baselineResults = candidates.map(({ ride, driver }) => {
-    const breakdown = calculateRideMatch(ride, driver, null, query);
+    const breakdown = calculateRideMatch(ride, driver, user, query);
     const driverWithoutPassword = driver
       ? (({ password, ...rest }) => rest)(driver)
       : null;
@@ -194,7 +195,19 @@ export async function rankCandidateRidesML(
         const queryMins = query.time
           ? parseInt(query.time.split(":")[0]) * 60 + parseInt(query.time.split(":")[1] || "0")
           : 0;
-        const departureDiff = Math.abs(queryMins - rideMins);
+        const departureDiff = query.time ? Math.abs(queryMins - rideMins) : 0;
+
+        const completedCount = item.driver?.completedRidesCount || 0;
+        const cancelCount = item.driver?.cancellationCount || 0;
+        const totalTrips = completedCount + cancelCount;
+        const cancellationRate = totalTrips > 0 ? Math.min(1, Math.round((cancelCount / totalTrips) * 1000) / 1000) : 0;
+
+        const genderPrefMatch =
+          !query.genderPref || query.genderPref === "No preference"
+            ? 1
+            : item.driver?.gender?.toLowerCase() === query.genderPref.toLowerCase()
+            ? 1
+            : 0;
 
         return {
           ride_id: item.ride.id,
@@ -202,10 +215,10 @@ export async function rankCandidateRidesML(
           departure_diff_mins: departureDiff,
           pickup_dev_km: item.breakdown.detourKm * 0.5,
           dest_dev_km: item.breakdown.detourKm * 0.5,
-          driver_rating: item.driver?.rating || 4.0,
-          driver_trust_score: item.driver?.trustScore || 85.0,
-          cancellation_rate: 0.05,
-          gender_pref_match: 1,
+          driver_rating: item.driver?.rating && item.driver.rating > 0 ? item.driver.rating : 4.0,
+          driver_trust_score: item.driver?.trustScore ?? 85.0,
+          cancellation_rate: cancellationRate,
+          gender_pref_match: genderPrefMatch,
         };
       }),
     };

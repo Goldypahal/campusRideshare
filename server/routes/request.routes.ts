@@ -66,18 +66,23 @@ router.post("/", authenticateToken, requireVerified, async (req: AuthRequest, re
 router.get("/my", authenticateToken, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const requests = await storage.getRideRequestsByPassenger(req.user!.id);
-    const requestsWithRides = await Promise.all(
-      requests.map(async (request) => {
-        const ride = await storage.getRide(request.rideId);
-        const driver = ride ? await storage.getUser(ride.driverId) : null;
-        const driverPublic = driver ? { ...driver, password: undefined } : null;
-        return {
-          ...request,
-          ride: ride ? { ...ride, driver: driverPublic } : null,
-          driver: driverPublic, // Preserved at top-level for client my-rides.tsx compatibility
-        };
-      })
+    const rideList = await Promise.all(
+      Array.from(new Set(requests.map((r) => r.rideId))).map((rideId) => storage.getRide(rideId))
     );
+    const rideMap = new Map(rideList.filter(Boolean).map((r) => [r!.id, r!]));
+    const driverIds = Array.from(new Set(Array.from(rideMap.values()).map((r) => r.driverId)));
+    const driverMap = await storage.getUsersByIds(driverIds);
+
+    const requestsWithRides = requests.map((request) => {
+      const ride = rideMap.get(request.rideId) || null;
+      const driver = ride ? driverMap.get(ride.driverId) || null : null;
+      const driverPublic = driver ? (({ password, ...rest }) => rest)(driver) : null;
+      return {
+        ...request,
+        ride: ride ? { ...ride, driver: driverPublic } : null,
+        driver: driverPublic,
+      };
+    });
     res.json(requestsWithRides);
   } catch (error: any) {
     next(error);
@@ -88,23 +93,28 @@ router.get("/my", authenticateToken, async (req: AuthRequest, res: Response, nex
 router.get("/driver/incoming", authenticateToken, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const rides = await storage.getRidesByDriver(req.user!.id);
-    const allRequests = await Promise.all(
-      rides.map(async (ride) => {
-        const requests = await storage.getRideRequestsByRide(ride.id);
-        const requestsWithPassengers = await Promise.all(
-          requests.map(async (request) => {
-            const passenger = await storage.getUser(request.passengerId);
-            return {
-              ...request,
-              passenger: passenger ? { ...passenger, password: undefined } : null,
-              ride,
-            };
-          })
-        );
-        return requestsWithPassengers;
+    const requestsPerRide = await Promise.all(
+      rides.map(async (ride) => ({
+        ride,
+        requests: await storage.getRideRequestsByRide(ride.id),
+      }))
+    );
+    const passengerIds = Array.from(
+      new Set(requestsPerRide.flatMap(({ requests }) => requests.map((r) => r.passengerId)))
+    );
+    const passengerMap = await storage.getUsersByIds(passengerIds);
+
+    const allRequests = requestsPerRide.flatMap(({ ride, requests }) =>
+      requests.map((request) => {
+        const passenger = passengerMap.get(request.passengerId);
+        return {
+          ...request,
+          passenger: passenger ? (({ password, ...rest }) => rest)(passenger) : null,
+          ride,
+        };
       })
     );
-    res.json(allRequests.flat());
+    res.json(allRequests);
   } catch (error: any) {
     next(error);
   }

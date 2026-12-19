@@ -1,0 +1,40 @@
+{
+  "title": "CampusRide Production Overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "title": "HTTP Request Rate (RPS)",
+      "type": "timeseries",
+      "targets": [{ "expr": "sum(rate(campusride_http_requests_total[1m])) by (status_code)" }]
+    },
+    {
+      "id": 2,
+      "title": "HTTP P95 Latency (s)",
+      "type": "timeseries",
+      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(campusride_http_request_duration_seconds_bucket[5m])) by (le))" }]
+    },
+    {
+      "id": 3,
+      "title": "Active WebSocket Connections",
+      "type": "stat",
+      "targets": [{ "expr": "campusride_ws_connections_active" }]
+    },
+    {
+      "id": 4,
+      "title": "SOS Incidents Triggered",
+      "type": "timeseries",
+      "targets": [{ "expr": "sum(increase(campusride_sos_incidents_total[15m])) by (dispatch_status)" }]
+    },
+    {
+      "id": 5,
+      "title": "Database & Redis Health",
+      "type": "stat",
+      "targets": [
+        { "expr": "campusride_db_connected" },
+        { "expr": "campusride_redis_connected" }
+      ]
+    }
+  ]
+}

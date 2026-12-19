@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import { ZodError } from "zod";
+import { captureServerException } from "./services/observability.service";
 
 export interface ProblemDetails {
   type: string;
@@ -153,6 +154,7 @@ export function formatError(err: unknown, req?: Request): ProblemDetails {
 
   if (status >= 500) {
     console.error("[InternalServerError]", err);
+    captureServerException(err, { path: req?.path, method: req?.method });
   }
 
   const detail = (status >= 500 && isProduction)

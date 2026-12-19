@@ -7,6 +7,7 @@ import { storage } from "../storage";
 import { env } from "../env";
 import { lookupKnownPlace } from "../services/external-rides/landmarks";
 import { uberProvider } from "../services/external-rides/uber.provider";
+import { signAccessToken } from "../routes/auth.routes";
 
 async function runExternalRidesTests() {
   console.log("🧪 Running External Ride-Hailing Fallback (Uber, Ola, Rapido) Tests...");
@@ -30,11 +31,7 @@ async function runExternalRidesTests() {
     gender: "Female",
   });
 
-  const authToken = jwt.sign(
-    { id: user.id, email: user.email, role: "student" },
-    jwtSecret,
-    { expiresIn: "1h" }
-  );
+  const authToken = signAccessToken({ id: user.id, email: user.email, role: "student" });
 
   // Set test Uber Client ID
   env.UBER_CLIENT_ID = "test_uber_client_id_xyz123";
@@ -289,11 +286,7 @@ async function runExternalRidesTests() {
       gender: "Male",
     });
 
-    const rateLimitToken = jwt.sign(
-      { id: rateLimitUser.id, email: rateLimitUser.email, role: "student" },
-      jwtSecret,
-      { expiresIn: "1h" }
-    );
+    const rateLimitToken = signAccessToken({ id: rateLimitUser.id, email: rateLimitUser.email, role: "student" });
 
     // Perform exactly 20 valid requests
     for (let i = 1; i <= 20; i++) {

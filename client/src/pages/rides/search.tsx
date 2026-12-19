@@ -1,36 +1,71 @@
-import { useState } from "react";
+import { useState, useCallback } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import SearchFilters from "@/components/rides/search-filters";
 import RideCard from "@/components/rides/ride-card";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
 import { filterAndSortRides, type RideWithDriver } from "@/lib/matching";
-import { apiRequest, queryClient } from "@/lib/queryClient";
-import { getAuthHeaders, isAuthenticated } from "@/lib/auth";
+import { ApiError, apiRequest, queryClient } from "@/lib/queryClient";
+import { isAuthenticated } from "@/lib/auth";
 import { useLocation } from "wouter";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { RideCardSkeleton } from "@/components/ui/skeleton-loaders";
-import { Sparkles, Car } from "lucide-react";
+import { Sparkles, Car, ChevronLeft, ChevronRight } from "lucide-react";
 import { ExternalRideSheet } from "@/components/rides/external-ride-sheet";
+import { ChatDialog } from "@/components/messages/chat-dialog";
 
 export default function SearchRides() {
   const [, navigate] = useLocation();
   const { toast } = useToast();
   const [activeTab, setActiveTab] = useState<"all" | "smart">("all");
+  const [page, setPage] = useState(1);
 
-  // Connect to WebSocket for real-time notifications
-  useWebSocket((event) => {
-    if (!event || !event.type) return;
-    if (event.type === 'ride_request_created' || event.type === 'ride_request') {
-      toast({ title: 'New Ride Request', description: 'You have a new ride request' });
-    }
-    if (event.type === 'ride_request_status') {
-      toast({ title: 'Request Update', description: `Your request was ${event.request.status}` });
-    }
-    if (event.type === 'sos') {
-      toast({ title: '🚨 SOS Alert', description: `${event.sos.userName}: ${event.sos.message}`, variant: "destructive" });
-    }
-  });
+  const [chatTarget, setChatTarget] = useState<{
+    otherUserId: string;
+    otherUserName: string;
+    rideId: string;
+  } | null>(null);
+
+  const handleWsEvent = useCallback(
+    (event: any) => {
+      if (!event || !event.type) return;
+      if (event.type === "ride_request_created") {
+        toast({ title: "New Ride Request", description: "A student requested to join your ride." });
+        queryClient.invalidateQueries({ queryKey: ["/api/ride-requests/driver/incoming"] });
+      }
+      if (event.type === "ride_request_accepted") {
+        toast({ title: "Request Accepted", description: "Your ride request was accepted!" });
+        queryClient.invalidateQueries({ queryKey: ["/api/ride-requests/my"] });
+      }
+      if (event.type === "ride_request_rejected") {
+        toast({ title: "Request Declined", description: "Your ride request was declined." });
+        queryClient.invalidateQueries({ queryKey: ["/api/ride-requests/my"] });
+      }
+      if (event.type === "ride_cancelled_by_driver" || event.type === "ride_request_cancelled") {
+        toast({
+          title: "Ride Update",
+          description: event.message || "A ride booking was cancelled.",
+          variant: "destructive",
+        });
+        queryClient.invalidateQueries({ queryKey: ["/api/rides"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/ride-requests/my"] });
+      }
+      if (event.type === "new_message") {
+        toast({ title: "New Message", description: event.message?.content || "You received a new message." });
+        queryClient.invalidateQueries({ queryKey: ["/api/messages"] });
+      }
+      if (event.type === "safety_incident") {
+        toast({
+          title: "🚨 SOS Alert",
+          description: `${event.incident?.userName || "Rider"}: ${event.incident?.message || "Emergency triggered"}`,
+          variant: "destructive",
+        });
+      }
+    },
+    [toast]
+  );
+
+  useWebSocket(handleWsEvent);
 
   const [filters, setFilters] = useState({
     origin: "",
@@ -43,14 +78,18 @@ export default function SearchRides() {
   });
   const [sortBy, setSortBy] = useState<"match" | "time">("match");
   const [isExternalSheetOpen, setIsExternalSheetOpen] = useState(false);
-  const [externalFallbackReason, setExternalFallbackReason] = useState<"no_match" | "low_match" | "too_soon" | "manual">("manual");
+  const [externalFallbackReason, setExternalFallbackReason] = useState<
+    "no_match" | "low_match" | "too_soon" | "manual"
+  >("manual");
+
+  const isAuth = isAuthenticated();
 
   const { data: externalProvidersData } = useQuery<{
     providers: Array<{ id: string; displayName: string }>;
     settings: { matchThreshold: number; soonMinutes: number };
   }>({
-    queryKey: ['/api/external-rides/providers'],
-    enabled: isAuthenticated(),
+    queryKey: ["/api/external-rides/providers"],
+    enabled: isAuth,
     queryFn: async () => {
       const res = await apiRequest("GET", "/api/external-rides/providers");
       return res.json();
@@ -58,35 +97,65 @@ export default function SearchRides() {
   });
 
   const { data: currentUser } = useQuery({
-    queryKey: ['/api/auth/me'],
-    enabled: isAuthenticated(),
+    queryKey: ["/api/auth/me"],
+    enabled: isAuth,
     queryFn: async () => {
-      const response = await fetch('/api/auth/me', {
-         headers: getAuthHeaders() as Record<string, string>,
-      });
-      if (!response.ok) throw new Error('Failed to fetch user');
-      return response.json();
+      try {
+        const response = await apiRequest("GET", "/api/auth/me");
+        return response.json();
+      } catch {
+        return null;
+      }
     },
   });
 
-  const { data: rides = [], isLoading: isRidesLoading } = useQuery({
-    queryKey: ['/api/rides'],
+  const { data: myRequests = [] } = useQuery<any[]>({
+    queryKey: ["/api/ride-requests/my"],
+    enabled: isAuth,
     queryFn: async () => {
-      const response = await fetch('/api/rides');
-      if (!response.ok) throw new Error('Failed to fetch rides');
+      try {
+        const res = await apiRequest("GET", "/api/ride-requests/my");
+        return res.json();
+      } catch {
+        return [];
+      }
+    },
+  });
+
+  const buildSearchParams = () => {
+    const params = new URLSearchParams();
+    if (filters.origin.trim()) params.set("origin", filters.origin.trim());
+    if (filters.destination.trim()) params.set("destination", filters.destination.trim());
+    if (filters.date) params.set("date", filters.date);
+    if (filters.time) params.set("time", filters.time);
+    if (filters.gender !== "No preference") params.set("genderPref", filters.gender);
+    if (filters.academicYear !== "Any year") params.set("yearPref", filters.academicYear);
+    return params;
+  };
+
+  const { data: ridesResponse, isLoading: isRidesLoading } = useQuery({
+    queryKey: ["/api/rides", filters, page],
+    queryFn: async () => {
+      const params = buildSearchParams();
+      params.set("page", String(page));
+      params.set("limit", "20");
+      const response = await fetch(`/api/rides?${params.toString()}`);
+      if (!response.ok) throw new Error("Failed to fetch rides");
       return response.json();
     },
   });
 
   const { data: smartMatches = [], isLoading: isSmartLoading } = useQuery({
-    queryKey: ['/api/rides/smart-matches'],
-    enabled: isAuthenticated() && activeTab === "smart",
+    queryKey: ["/api/rides/smart-matches", filters],
+    enabled: isAuth && activeTab === "smart",
     queryFn: async () => {
-      const response = await fetch('/api/rides/smart-matches', {
-        headers: getAuthHeaders() as Record<string, string>,
-      });
-      if (!response.ok) return [];
-      return response.json();
+      try {
+        const params = buildSearchParams();
+        const response = await apiRequest("GET", `/api/rides/smart-matches?${params.toString()}`);
+        return response.json();
+      } catch {
+        return [];
+      }
     },
   });
 
@@ -95,7 +164,7 @@ export default function SearchRides() {
       if (!isAuthenticated()) {
         throw new Error("Please login to request rides");
       }
-      
+
       const response = await apiRequest("POST", "/api/ride-requests", {
         rideId,
         message: "Hi! I'd like to join your ride.",
@@ -107,9 +176,19 @@ export default function SearchRides() {
         title: "Ride request sent!",
         description: "The driver will be notified of your request.",
       });
-      queryClient.invalidateQueries({ queryKey: ['/api/ride-requests'] });
+      queryClient.invalidateQueries({ queryKey: ["/api/ride-requests/my"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/rides"] });
     },
     onError: (error: Error) => {
+      if (error instanceof ApiError && error.code === "EMAIL_VERIFICATION_REQUIRED") {
+        toast({
+          title: "Email verification required",
+          description: "Verify your institutional email before requesting rides.",
+          variant: "destructive",
+        });
+        navigate("/verify-email");
+        return;
+      }
       if (error.message.includes("login")) {
         navigate("/login");
       } else {
@@ -123,6 +202,7 @@ export default function SearchRides() {
   });
 
   const handleSearch = (newFilters: typeof filters) => {
+    setPage(1);
     setFilters(newFilters);
   };
 
@@ -130,18 +210,38 @@ export default function SearchRides() {
     requestRideMutation.mutate(rideId);
   };
 
-  const handleSendMessage = (_driverId: string) => {
+  const handleSendMessage = (driverId: string, rideId: string) => {
     if (!isAuthenticated()) {
       navigate("/login");
       return;
     }
-    toast({
-      title: "Direct Messaging",
-      description: "Direct messaging features are active via live notifications.",
+
+    const activeRequestForRide = myRequests.find(
+      (r) =>
+        (r.rideId === rideId || r.ride?.id === rideId) &&
+        ["pending", "accepted"].includes(r.status)
+    );
+
+    const matchingRide = currentRidesList.find((r: any) => r.id === rideId);
+
+    if (!activeRequestForRide) {
+      toast({
+        title: "Request seat to unlock messaging",
+        description:
+          "For student privacy, direct messaging is enabled once you have a pending or accepted request on this ride.",
+      });
+      return;
+    }
+
+    setChatTarget({
+      otherUserId: driverId,
+      otherUserName: matchingRide?.driver?.fullName || "Driver",
+      rideId,
     });
   };
 
-  const rawRides = Array.isArray(rides) ? rides : (rides?.items || []);
+  const rawRides = Array.isArray(ridesResponse) ? ridesResponse : ridesResponse?.items || [];
+  const totalPages = !Array.isArray(ridesResponse) ? ridesResponse?.totalPages || 1 : 1;
   const currentRidesList = activeTab === "smart" ? smartMatches : rawRides;
   const isLoading = activeTab === "smart" ? isSmartLoading : isRidesLoading;
 
@@ -151,18 +251,21 @@ export default function SearchRides() {
       gender: filters.gender,
       academicYear: filters.academicYear,
       verifiedOnly: filters.verifiedOnly,
+      date: filters.date || undefined,
+      time: filters.time || undefined,
     },
     filters.origin,
     filters.destination
   );
 
-  const sortedRides = sortBy === "time" 
-    ? [...filteredRides].sort((a, b) => {
-        const timeA = new Date(`${a.date} ${a.time}`);
-        const timeB = new Date(`${b.date} ${b.time}`);
-        return timeA.getTime() - timeB.getTime();
-      })
-    : filteredRides;
+  const sortedRides =
+    sortBy === "time"
+      ? [...filteredRides].sort((a, b) => {
+          const timeA = new Date(`${a.date} ${a.time}`);
+          const timeB = new Date(`${b.date} ${b.time}`);
+          return timeA.getTime() - timeB.getTime();
+        })
+      : filteredRides;
 
   // External ride fallback recommendation logic
   const matchThreshold = externalProvidersData?.settings?.matchThreshold ?? 60;
@@ -170,10 +273,12 @@ export default function SearchRides() {
   const hasExternalProviders = (externalProvidersData?.providers?.length ?? 0) > 0;
 
   const noRidesFound = !isLoading && sortedRides.length === 0;
-  const bestMatchScore = sortedRides.length > 0
-    ? Math.max(...sortedRides.map((r: any) => r.matchPercentage ?? r.matchScore ?? 0))
-    : 0;
-  const isLowMatch = !isLoading && sortedRides.length > 0 && bestMatchScore > 0 && bestMatchScore < matchThreshold;
+  const bestMatchScore =
+    sortedRides.length > 0
+      ? Math.max(...sortedRides.map((r: any) => r.matchPercentage ?? r.matchScore ?? 0))
+      : 0;
+  const isLowMatch =
+    !isLoading && sortedRides.length > 0 && bestMatchScore > 0 && bestMatchScore < matchThreshold;
 
   let isDepartureSoon = false;
   if (filters.date && filters.time) {
@@ -184,34 +289,44 @@ export default function SearchRides() {
       if (diffMinutes > 0 && diffMinutes <= soonMinutesThreshold) {
         isDepartureSoon = true;
       }
-    } catch (e) {}
+    } catch {}
   }
 
   const shouldSuggestExternal = hasExternalProviders && (noRidesFound || isLowMatch || isDepartureSoon);
   const bannerReason = noRidesFound ? "no_match" : isDepartureSoon ? "too_soon" : "low_match";
 
   return (
-    <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+    <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 pb-24 space-y-8">
       <SearchFilters onSearch={handleSearch} />
 
       <section className="space-y-6">
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
             <h3 className="text-2xl font-bold">Available Rides</h3>
             <div className="flex bg-muted p-1 rounded-lg border text-xs">
               <button
+                type="button"
                 onClick={() => setActiveTab("all")}
                 className={`px-3 py-1 rounded-md transition-all font-medium ${
                   activeTab === "all" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"
                 }`}
+                data-testid="tab-all-rides"
               >
                 All Rides
               </button>
               <button
-                onClick={() => setActiveTab("smart")}
+                type="button"
+                onClick={() => {
+                  if (!isAuth) {
+                    navigate("/login");
+                    return;
+                  }
+                  setActiveTab("smart");
+                }}
                 className={`px-3 py-1 rounded-md transition-all font-medium flex items-center gap-1 ${
                   activeTab === "smart" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"
                 }`}
+                data-testid="tab-smart-matches"
               >
                 <Sparkles className="w-3.5 h-3.5 text-primary" /> Smart Airport & Break Matches
               </button>
@@ -219,7 +334,7 @@ export default function SearchRides() {
           </div>
 
           <div className="flex space-x-2">
-            <Button 
+            <Button
               variant={sortBy === "time" ? "default" : "outline"}
               size="sm"
               onClick={() => setSortBy("time")}
@@ -227,7 +342,7 @@ export default function SearchRides() {
             >
               Sort by time
             </Button>
-            <Button 
+            <Button
               variant={sortBy === "match" ? "default" : "outline"}
               size="sm"
               onClick={() => setSortBy("match")}
@@ -315,6 +430,32 @@ export default function SearchRides() {
                 currentUserId={currentUser?.id}
               />
             ))}
+
+            {activeTab === "all" && totalPages > 1 && (
+              <div className="flex items-center justify-center gap-3 pt-4">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  data-testid="button-prev-page"
+                >
+                  <ChevronLeft className="w-4 h-4 mr-1" /> Previous
+                </Button>
+                <span className="text-xs text-muted-foreground">
+                  Page {page} of {totalPages}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={page >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  data-testid="button-next-page"
+                >
+                  Next <ChevronRight className="w-4 h-4 ml-1" />
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -341,6 +482,17 @@ export default function SearchRides() {
         dropoffLabel={filters.destination}
         reason={externalFallbackReason}
       />
+
+      {chatTarget && (
+        <ChatDialog
+          open={Boolean(chatTarget)}
+          onOpenChange={(open) => !open && setChatTarget(null)}
+          otherUserId={chatTarget.otherUserId}
+          otherUserName={chatTarget.otherUserName}
+          rideId={chatTarget.rideId}
+          currentUserId={currentUser?.id}
+        />
+      )}
     </main>
   );
 }

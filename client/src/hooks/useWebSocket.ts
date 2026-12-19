@@ -1,54 +1,83 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ensureAccessToken, isAuthenticated } from "@/lib/auth";
 
 type EventHandler = (data: any) => void;
 
 export function useWebSocket(onEvent: EventHandler) {
   const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const connectEpochRef = useRef(0);
+  const onEventRef = useRef<EventHandler>(onEvent);
+  const [isConnected, setIsConnected] = useState(false);
 
   useEffect(() => {
-    let pingInterval: NodeJS.Timeout | null = null;
+    onEventRef.current = onEvent;
+  }, [onEvent]);
+
+  const sendJson = useCallback((payload: Record<string, unknown>) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }, []);
+
+  useEffect(() => {
+    let pingInterval: ReturnType<typeof setInterval> | null = null;
     let isMounted = true;
 
     async function connect() {
-      const token = localStorage.getItem('token');
-      // If no token exists, do not attempt to open an unauthorized socket
-      if (!token || !isMounted) return;
+      const myEpoch = ++connectEpochRef.current;
+      const token = await ensureAccessToken();
+      if (!token || !isMounted || myEpoch !== connectEpochRef.current) {
+        if (!token) setIsConnected(false);
+        return;
+      }
 
       let ticket: string | null = null;
       try {
-        const ticketRes = await fetch('/api/auth/ws-ticket', {
-          method: 'POST',
+        const ticketRes = await fetch("/api/auth/ws-ticket", {
+          method: "POST",
+          credentials: "include",
           headers: {
-            'Content-Type': 'application/json',
+            "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
           },
         });
         if (ticketRes.ok) {
           const data = await ticketRes.json();
           ticket = data.ticket;
+        } else if (ticketRes.status === 401 || ticketRes.status === 403) {
+          setIsConnected(false);
+          return;
         }
-      } catch (err) {
-        console.warn('WS: ticket fetch error, falling back:', err);
+      } catch {
+        if (isMounted && myEpoch === connectEpochRef.current) {
+          reconnectTimeoutRef.current = setTimeout(connect, 3000);
+        }
+        return;
       }
 
-      if (!isMounted) return;
+      if (!isMounted || !ticket || myEpoch !== connectEpochRef.current) return;
 
-      const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      const scheme = window.location.protocol === "https:" ? "wss" : "ws";
       const host = window.location.host;
-      const url = ticket
-        ? `${scheme}://${host}/ws?ticket=${encodeURIComponent(ticket)}`
-        : `${scheme}://${host}/ws?token=${encodeURIComponent(token)}`;
+      const url = `${scheme}://${host}/ws?ticket=${encodeURIComponent(ticket)}`;
 
       try {
         const ws = new WebSocket(url);
         wsRef.current = ws;
 
         ws.onopen = () => {
-          console.log('WS: Connected and authenticated with server');
+          if (!isMounted || myEpoch !== connectEpochRef.current) {
+            ws.close();
+            return;
+          }
+          setIsConnected(true);
+          onEventRef.current?.({ type: "ws_connected" });
           pingInterval = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'ping' }));
+              ws.send(JSON.stringify({ type: "ping" }));
             }
           }, 25000);
         };
@@ -56,46 +85,66 @@ export function useWebSocket(onEvent: EventHandler) {
         ws.onmessage = (ev) => {
           try {
             const data = JSON.parse(ev.data);
-            if (data.type === 'pong') return;
-            if (data.type === 'error') {
-              console.warn('WS server notification:', data.message);
-              return;
-            }
-            onEvent && onEvent(data);
-          } catch (e) {}
+            if (data.type === "pong") return;
+            onEventRef.current?.(data);
+          } catch {
+            // Ignore malformed JSON frames
+          }
         };
 
         ws.onclose = (event) => {
+          if (myEpoch === connectEpochRef.current) {
+            setIsConnected(false);
+          }
           if (pingInterval) clearInterval(pingInterval);
           if (event.code === 4401) {
-            console.warn('WS: Closed due to authentication failure (4401)');
-            return; // Do not auto-reconnect if token was rejected
+            return;
           }
-          if (isMounted) {
-            console.log('WS: Disconnected, scheduling reconnection in 3s...');
+          if (isMounted && myEpoch === connectEpochRef.current && isAuthenticated()) {
             reconnectTimeoutRef.current = setTimeout(connect, 3000);
           }
         };
 
-        ws.onerror = (e) => {
-          console.warn('WS connection notice:', e);
-        };
-      } catch (e) {
-        console.error('WS setup error:', e);
-      }
+        ws.onerror = () => {};
+      } catch {}
     }
 
     connect();
 
+    const handleAuthChange = () => {
+      connectEpochRef.current++;
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {}
+        wsRef.current = null;
+      }
+      if (reconnectTimeoutRef.current) {
+        clearTimeout(reconnectTimeoutRef.current);
+      }
+      if (isAuthenticated()) {
+        connect();
+      } else {
+        setIsConnected(false);
+      }
+    };
+
+    window.addEventListener("auth-change", handleAuthChange);
+
     return () => {
       isMounted = false;
+      connectEpochRef.current++;
+      setIsConnected(false);
+      window.removeEventListener("auth-change", handleAuthChange);
       if (pingInterval) clearInterval(pingInterval);
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       if (wsRef.current) {
         try {
           wsRef.current.close();
-        } catch (e) {}
+        } catch {}
       }
     };
-  }, [onEvent]);
+  }, []);
+
+  return { isConnected, sendJson };
 }

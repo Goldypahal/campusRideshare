@@ -28,7 +28,7 @@ import {
   externalRideHandoffs,
 } from "@shared/schema";
 import { db } from "./db";
-import { eq, or, and, asc, desc, gt, gte, sql } from "drizzle-orm";
+import { eq, or, and, asc, desc, gt, gte, inArray, sql } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import { calculateTrustScore } from "./services/reputation.service";
 
@@ -61,6 +61,7 @@ export interface PaginatedRides {
 export interface IStorage {
   // User methods
   getUser(id: string): Promise<User | undefined>;
+  getUsersByIds(ids: string[]): Promise<Map<string, User>>;
   getUserByEmail(email: string): Promise<User | undefined>;
   createUser(user: InsertUser): Promise<User>;
   updateUser(id: string, user: Partial<User>): Promise<User | undefined>;
@@ -145,6 +146,17 @@ export class DatabaseStorage implements IStorage {
     return user;
   }
 
+  async getUsersByIds(ids: string[]): Promise<Map<string, User>> {
+    const result = new Map<string, User>();
+    if (!db || ids.length === 0) return result;
+    const uniqueIds = Array.from(new Set(ids));
+    const rows = await db.select().from(users).where(inArray(users.id, uniqueIds));
+    for (const user of rows) {
+      result.set(user.id, user);
+    }
+    return result;
+  }
+
   async getUserByEmail(email: string): Promise<User | undefined> {
     if (!db) return undefined;
     const [user] = await db.select().from(users).where(eq(users.email, email));
@@ -156,8 +168,15 @@ export class DatabaseStorage implements IStorage {
     const [user] = await db.insert(users).values({
       ...insertUser,
       role: (insertUser as any).role ?? "student",
+      verificationTier: (insertUser as any).verificationTier ?? "T1",
       homeAirport: insertUser.homeAirport ?? null,
       housingZone: insertUser.housingZone ?? null,
+      phoneNumber: (insertUser as any).phoneNumber ?? null,
+      emergencyContactName: (insertUser as any).emergencyContactName ?? null,
+      emergencyContactPhone: (insertUser as any).emergencyContactPhone ?? null,
+      dateOfBirth: (insertUser as any).dateOfBirth ?? null,
+      isAdult: (insertUser as any).isAdult ?? true,
+      ageAssuranceStatus: (insertUser as any).ageAssuranceStatus ?? "self_declared",
     }).returning();
     return user;
   }
@@ -170,12 +189,25 @@ export class DatabaseStorage implements IStorage {
 
   async createRide(rideData: InsertRide & { driverId: string }): Promise<Ride> {
     if (!db) throw new Error("Database not connected");
+    const departureAt = rideData.departureAt ? new Date(rideData.departureAt) : null;
+    const recurrenceEndAt = rideData.recurrenceEndAt ? new Date(rideData.recurrenceEndAt) : null;
     const [ride] = await db.insert(rides).values({
       ...rideData,
+      campusId: rideData.campusId ?? null,
+      departureAt,
+      timezone: rideData.timezone ?? "Asia/Kolkata",
+      routeSource: (rideData as any).routeSource ?? "estimated",
+      maxCostCap: (rideData as any).maxCostCap ?? null,
       vehicle: rideData.vehicle ?? null,
       notes: rideData.notes ?? null,
       isRecurring: rideData.isRecurring ?? false,
       recurrencePattern: rideData.recurrencePattern ?? null,
+      recurrenceRrule: rideData.recurrenceRrule ?? null,
+      recurrenceEndAt,
+      parentRideId: (rideData as any).parentRideId ?? null,
+      occurrenceDate: (rideData as any).occurrenceDate ?? null,
+      recurrenceExceptions: (rideData as any).recurrenceExceptions ?? null,
+      tripPinRequired: rideData.tripPinRequired ?? true,
     }).returning();
     return ride;
   }
@@ -221,33 +253,57 @@ export class DatabaseStorage implements IStorage {
     if (params.minSeats) {
       conditions.push(gte(rides.availableSeats, params.minSeats));
     }
+    if (params.time && /^\d{1,2}:\d{2}/.test(params.time.trim())) {
+      const [hh, mm] = params.time.trim().split(":").map((x) => parseInt(x, 10) || 0);
+      const targetMins = hh * 60 + mm;
+      const windowMins = params.timeWindow || 30;
+      conditions.push(
+        sql`(
+          ${rides.time} !~ '^[0-9]{1,2}:[0-9]{2}'
+          OR ABS((split_part(${rides.time}, ':', 1)::int * 60 + split_part(${rides.time}, ':', 2)::int) - ${targetMins}) <= ${windowMins}
+        )`
+      );
+    }
+
+    const activeGenderPref =
+      params.genderPref && params.genderPref !== "No preference" ? params.genderPref.toLowerCase() : null;
+    const activeYearPref =
+      params.yearPref && params.yearPref !== "Any year" ? params.yearPref.toLowerCase() : null;
+
+    if (activeGenderPref) {
+      conditions.push(sql`LOWER(${users.gender}) = ${activeGenderPref}`);
+    }
+    if (activeYearPref) {
+      conditions.push(sql`LOWER(${users.academicYear}) = ${activeYearPref}`);
+    }
 
     const whereClause = and(...conditions);
 
-    // Total count query
+    // Total count query with joined driver constraints
     const [countResult] = await db
       .select({ count: sql<number>`count(*)` })
       .from(rides)
+      .leftJoin(users, eq(rides.driverId, users.id))
       .where(whereClause);
     const total = Number(countResult?.count || 0);
 
-    // Filtered page query
-    const rawRides = await db
-      .select()
+    // Filtered page query with joined driver (zero N+1)
+    const rows = await db
+      .select({
+        ride: rides,
+        driver: users,
+      })
       .from(rides)
+      .leftJoin(users, eq(rides.driverId, users.id))
       .where(whereClause)
       .orderBy(desc(rides.createdAt))
       .offset(offset)
       .limit(limit);
 
-    // Attach drivers
-    const items: RideWithDriver[] = await Promise.all(
-      rawRides.map(async (r) => {
-        const d = await this.getUser(r.driverId);
-        const driverSafe = d ? (({ password, ...rest }) => rest)(d) : null;
-        return { ...r, driver: driverSafe };
-      })
-    );
+    const items: RideWithDriver[] = rows.map(({ ride, driver }) => ({
+      ...ride,
+      driver: driver ? (({ password, ...rest }) => rest)(driver) : null,
+    }));
 
     return {
       items,
@@ -678,7 +734,11 @@ export class DatabaseStorage implements IStorage {
 
   async listActiveIncidents(): Promise<SafetyIncident[]> {
     if (!db) return [];
-    return db.select().from(safetyIncidents).where(eq(safetyIncidents.status, "active")).orderBy(desc(safetyIncidents.createdAt));
+    return db
+      .select()
+      .from(safetyIncidents)
+      .where(inArray(safetyIncidents.status, ["active", "acknowledged"]))
+      .orderBy(desc(safetyIncidents.createdAt));
   }
 
   async createExternalRideHandoff(data: InsertExternalRideHandoff): Promise<ExternalRideHandoff> {
@@ -724,6 +784,15 @@ export class MemStorage implements IStorage {
     return this.users.get(id);
   }
 
+  async getUsersByIds(ids: string[]): Promise<Map<string, User>> {
+    const result = new Map<string, User>();
+    for (const id of ids) {
+      const user = this.users.get(id);
+      if (user) result.set(id, user);
+    }
+    return result;
+  }
+
   async getUserByEmail(email: string): Promise<User | undefined> {
     return Array.from(this.users.values()).find(user => user.email === email);
   }
@@ -735,6 +804,7 @@ export class MemStorage implements IStorage {
       id,
       role: (insertUser as any).role ?? "student",
       isVerified: false,
+      verificationTier: (insertUser as any).verificationTier ?? "T1",
       rating: 0,
       totalRides: 0,
       cancellationCount: 0,
@@ -742,6 +812,15 @@ export class MemStorage implements IStorage {
       trustScore: 85,
       homeAirport: insertUser.homeAirport ?? null,
       housingZone: insertUser.housingZone ?? null,
+      phoneNumber: (insertUser as any).phoneNumber ?? null,
+      emergencyContactName: (insertUser as any).emergencyContactName ?? null,
+      emergencyContactPhone: (insertUser as any).emergencyContactPhone ?? null,
+      dateOfBirth: (insertUser as any).dateOfBirth ?? null,
+      isAdult: (insertUser as any).isAdult ?? true,
+      ageAssuranceStatus: (insertUser as any).ageAssuranceStatus ?? "self_declared",
+      campusId: null,
+      deletedAt: null,
+      anonymizedAt: null,
       createdAt: new Date(),
     };
     this.users.set(id, user);
@@ -762,19 +841,32 @@ export class MemStorage implements IStorage {
     const ride: Ride = {
       ...rideData,
       id,
+      campusId: rideData.campusId ?? null,
       status: "active",
       createdAt: new Date(),
       originLat: rideData.originLat ?? null,
       originLng: rideData.originLng ?? null,
       destLat: rideData.destLat ?? null,
       destLng: rideData.destLng ?? null,
-      routePolyline: null,
-      estimatedDurationMins: null,
-      distanceKm: null,
+      routePolyline: rideData.routePolyline ?? null,
+      routeSource: (rideData as any).routeSource ?? "estimated",
+      estimatedDurationMins: rideData.estimatedDurationMins ?? null,
+      distanceKm: rideData.distanceKm ?? null,
+      departureAt: rideData.departureAt ? new Date(rideData.departureAt) : null,
+      timezone: rideData.timezone ?? "Asia/Kolkata",
+      maxCostCap: (rideData as any).maxCostCap ?? null,
       vehicle: rideData.vehicle ?? null,
       notes: rideData.notes ?? null,
       isRecurring: rideData.isRecurring ?? false,
       recurrencePattern: rideData.recurrencePattern ?? null,
+      recurrenceRrule: rideData.recurrenceRrule ?? null,
+      recurrenceEndAt: rideData.recurrenceEndAt ? new Date(rideData.recurrenceEndAt) : null,
+      parentRideId: (rideData as any).parentRideId ?? null,
+      occurrenceDate: (rideData as any).occurrenceDate ?? null,
+      recurrenceExceptions: (rideData as any).recurrenceExceptions ?? null,
+      tripPinRequired: rideData.tripPinRequired ?? true,
+      startedAt: null,
+      trackingActive: false,
     };
     this.rides.set(id, ride);
     return ride;
@@ -830,12 +922,17 @@ export class MemStorage implements IStorage {
       });
     }
 
-    if (params.genderPref || params.yearPref) {
-      filtered = filtered.filter(r => {
+    const activeGenderPref =
+      params.genderPref && params.genderPref !== "No preference" ? params.genderPref.toLowerCase() : null;
+    const activeYearPref =
+      params.yearPref && params.yearPref !== "Any year" ? params.yearPref.toLowerCase() : null;
+
+    if (activeGenderPref || activeYearPref) {
+      filtered = filtered.filter((r) => {
         const driver = this.users.get(r.driverId);
         if (!driver) return false;
-        if (params.genderPref && driver.gender.toLowerCase() !== params.genderPref.toLowerCase()) return false;
-        if (params.yearPref && driver.academicYear.toLowerCase() !== params.yearPref.toLowerCase()) return false;
+        if (activeGenderPref && driver.gender.toLowerCase() !== activeGenderPref) return false;
+        if (activeYearPref && driver.academicYear.toLowerCase() !== activeYearPref) return false;
         return true;
       });
     }
@@ -1185,6 +1282,9 @@ export class MemStorage implements IStorage {
       longitude: incidentData.longitude ?? null,
       status: incidentData.status ?? "active",
       severity: incidentData.severity ?? "critical",
+      escalationCount: 0,
+      escalationTriggeredAt: null,
+      lastEscalationStatus: null,
       acknowledgedBy: null,
       acknowledgedAt: null,
       resolvedBy: null,
@@ -1209,7 +1309,7 @@ export class MemStorage implements IStorage {
 
   async listActiveIncidents(): Promise<SafetyIncident[]> {
     return Array.from(this.incidentsMap.values())
-      .filter(i => i.status === "active")
+      .filter((i) => i.status === "active" || i.status === "acknowledged")
       .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0));
   }
 

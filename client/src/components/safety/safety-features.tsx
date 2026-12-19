@@ -10,7 +10,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { getAuthHeaders, isAuthenticated } from "@/lib/auth";
+import { isAuthenticated } from "@/lib/auth";
+import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 
 export default function SafetyFeatures() {
@@ -32,7 +33,7 @@ export default function SafetyFeatures() {
     setIsSubmitting(true);
     let coords: { latitude?: number; longitude?: number } = {};
 
-    if ("geolocation" in navigator) {
+    if (typeof navigator !== "undefined" && "geolocation" in navigator) {
       try {
         const position = await new Promise<GeolocationPosition>((resolve, reject) => {
           navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 4000 });
@@ -41,34 +42,26 @@ export default function SafetyFeatures() {
           latitude: position.coords.latitude,
           longitude: position.coords.longitude,
         };
-      } catch (err) {
-        console.warn("Could not retrieve precise GPS coordinates:", err);
+      } catch {
+        // Proceed without coordinates if browser denies geolocation
       }
     }
 
     try {
-      const response = await fetch("/api/safety/sos", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(getAuthHeaders() as Record<string, string>),
-        },
-        body: JSON.stringify({
-          message: "Emergency SOS triggered from student dashboard",
-          severity: "critical",
-          ...coords,
-        }),
+      const response = await apiRequest("POST", "/api/safety/sos", {
+        message: "Emergency SOS triggered from student dashboard",
+        severity: "critical",
+        ...coords,
       });
 
       const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.message || "Failed to broadcast emergency alert");
-      }
-
       setIncidentConfirmed(data);
       toast({
-        title: "SOS Alert Dispatched",
-        description: "Campus safety responders have been notified with your alert.",
+        title: "SOS Alert Recorded",
+        description:
+          (data?.respondersOnline ?? 0) > 0
+            ? `Dispatched to ${data.respondersOnline} active campus responder(s).`
+            : "Incident queued for responders (0 online right now). Dial 112 for immediate help.",
       });
     } catch (err: any) {
       toast({
@@ -94,7 +87,7 @@ export default function SafetyFeatures() {
               </div>
               <h4 className="font-semibold text-card-foreground">University Verified</h4>
               <p className="text-sm text-muted-foreground">
-                All users authenticated with verified institutional campus email addresses
+                Verified institutional campus email required before offering, booking, or messaging on rides
               </p>
             </div>
 
@@ -102,9 +95,9 @@ export default function SafetyFeatures() {
               <div className="safety-indicator w-16 h-16 rounded-full flex items-center justify-center mx-auto">
                 <MapPin className="text-white text-2xl" />
               </div>
-              <h4 className="font-semibold text-card-foreground">Active Journey Coordination</h4>
+              <h4 className="font-semibold text-card-foreground">SOS Incident Dispatch</h4>
               <p className="text-sm text-muted-foreground">
-                Real-time incident dispatch and route safety tracking for active trips
+                Durable SOS alert persistence with role-isolated dispatch to on-duty campus responders
               </p>
             </div>
 
@@ -114,7 +107,7 @@ export default function SafetyFeatures() {
               </div>
               <h4 className="font-semibold text-card-foreground">Reputation & Trust</h4>
               <p className="text-sm text-muted-foreground">
-                Multi-factor trust scores and verified community ratings protect every ride
+                Completed-trip ratings and trust scores computed from verified co-rider participation
               </p>
             </div>
           </div>
@@ -128,7 +121,7 @@ export default function SafetyFeatures() {
                 <div>
                   <h5 className="font-semibold text-card-foreground">Emergency Support</h5>
                   <p className="text-sm text-muted-foreground">
-                    Direct responder SOS alert and campus security escalation
+                    Direct responder SOS alert and 112 emergency dial link
                   </p>
                 </div>
               </div>
@@ -164,14 +157,19 @@ export default function SafetyFeatures() {
 
           {incidentConfirmed ? (
             <div className="p-4 bg-emerald-500/10 border border-emerald-500/30 rounded-xl space-y-2 text-sm">
-              <div className="flex items-center gap-2 text-emerald-700 font-semibold">
+              <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300 font-semibold">
                 <CheckCircle2 className="w-4 h-4" />
-                Incident Dispatched: #{incidentConfirmed.incident?.id?.slice(0, 8)}
+                Incident Recorded: #{incidentConfirmed.incident?.id?.slice(0, 8)}
               </div>
               <p className="text-muted-foreground">
                 Status: {incidentConfirmed.deliveryStatus} (Active Responders Online:{" "}
                 {incidentConfirmed.respondersOnline})
               </p>
+              {incidentConfirmed.respondersOnline === 0 && (
+                <p className="text-xs text-destructive font-medium">
+                  No live responder sockets are currently connected. Please dial 112 immediately if you are in danger.
+                </p>
+              )}
             </div>
           ) : (
             <div className="space-y-4 py-2">
@@ -197,6 +195,7 @@ export default function SafetyFeatures() {
                   variant="destructive"
                   onClick={handleTriggerSOS}
                   disabled={isSubmitting}
+                  data-testid="button-broadcast-sos"
                 >
                   {isSubmitting ? "Dispatching..." : "Broadcast SOS Alert"}
                 </Button>

@@ -4,7 +4,7 @@ import { registerRoutes } from "../routes";
 import { createTestClient } from "./test_client";
 import { emailService } from "../services/email.service";
 import { storage } from "../storage";
-import jwt from "jsonwebtoken";
+import { signAccessToken } from "../routes/auth.routes";
 import { env } from "../env";
 
 async function runHttpApiIntegrationTests() {
@@ -159,11 +159,7 @@ async function runHttpApiIntegrationTests() {
       gender: "Non-binary",
     });
     await storage.updateUser(adminUser.id, { role: "admin", isVerified: true });
-    const adminToken = jwt.sign(
-      { id: adminUser.id, email: adminUser.email, role: "admin" },
-      env.JWT_SECRET,
-      { expiresIn: "1h" }
-    );
+    const adminToken = signAccessToken({ id: adminUser.id, email: adminUser.email, role: "admin" });
 
     // Admin promotes Dave to "responder" via audited endpoint (Finding 1)
     const promoteRes = await testFetch(`/api/admin/users/${respData.user.id}/roles`, {
@@ -180,11 +176,7 @@ async function runHttpApiIntegrationTests() {
     assert.ok(promoteData.auditLogId, "Audit log ID generated for role change");
 
     // Re-issue Dave's token with updated role
-    respToken = jwt.sign(
-      { id: respData.user.id, email: "dave@campus.edu", role: "responder" },
-      env.JWT_SECRET,
-      { expiresIn: "7d" }
-    );
+    respToken = signAccessToken({ id: respData.user.id, email: "dave@campus.edu", role: "responder" });
 
     console.log("  ✅ Passed: Registration, email verification, privilege escalation prevention & role audit verified.");
 

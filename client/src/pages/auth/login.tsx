@@ -9,7 +9,7 @@ import { Label } from "@/components/ui/label";
 import { useToast } from "@/hooks/use-toast";
 import { loginSchema, type LoginData } from "@shared/schema";
 import { setAuthToken } from "@/lib/auth";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, queryClient } from "@/lib/queryClient";
 import { Mail, Lock } from "lucide-react";
 
 export default function Login() {
@@ -27,15 +27,22 @@ export default function Login() {
   const loginMutation = useMutation({
     mutationFn: async (data: LoginData) => {
       const response = await apiRequest("POST", "/api/auth/login", data);
-      return response.json();
+      const result = await response.json();
+      if (!result?.token) {
+        throw new Error("Authentication response did not include a token");
+      }
+      return result;
     },
     onSuccess: (data) => {
       setAuthToken(data.token);
+      queryClient.invalidateQueries({ queryKey: ["/api/auth/me"] });
       toast({
         title: "Login successful!",
-        description: "Welcome back to UniRide.",
+        description: data.user?.isVerified
+          ? "Welcome back to UniRide."
+          : "Signed in. Verify your campus email to offer or request rides.",
       });
-      navigate("/");
+      navigate(data.user?.isVerified ? "/" : "/verify-email");
     },
     onError: (error: Error) => {
       toast({
@@ -93,9 +100,9 @@ export default function Login() {
               )}
             </div>
 
-            <Button 
-              type="submit" 
-              className="w-full" 
+            <Button
+              type="submit"
+              className="w-full"
               disabled={loginMutation.isPending}
               data-testid="button-sign-in"
             >
@@ -103,13 +110,22 @@ export default function Login() {
             </Button>
           </form>
 
-          <div className="text-center">
+          <div className="text-center space-y-2">
+            <p className="text-sm text-muted-foreground">
+              <Link href="/forgot-password" className="text-primary hover:underline" data-testid="link-forgot-password">
+                Forgot your password?
+              </Link>
+            </p>
             <p className="text-sm text-muted-foreground">
               Don't have an account?{" "}
-              <Link href="/register">
-                <a className="text-primary hover:underline" data-testid="link-register">
-                  Sign up here
-                </a>
+              <Link href="/register" className="text-primary hover:underline" data-testid="link-register">
+                Sign up here
+              </Link>
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Need to verify your email?{" "}
+              <Link href="/verify-email" className="text-primary hover:underline" data-testid="link-verify-email">
+                Verify email token
               </Link>
             </p>
           </div>

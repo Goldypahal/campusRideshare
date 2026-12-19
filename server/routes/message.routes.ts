@@ -2,27 +2,19 @@ import { Router, type Response, type NextFunction } from "express";
 import { storage } from "../storage";
 import { insertMessageSchema } from "@shared/schema";
 import { authenticateToken, requireVerified, type AuthRequest } from "./auth.routes";
-import { ValidationError, ForbiddenError } from "../errors";
+import { redisService } from "../services/redis.service";
+import { ValidationError } from "../errors";
 
 const router = Router();
 
-// In-memory rate limiter for messages: max 30 messages per 60 seconds per user
-const messageRateMap = new Map<string, { count: number; resetTime: number }>();
-function messageRateLimiter(req: AuthRequest, res: Response, next: NextFunction) {
+// Redis-backed distributed rate limiter for messages: max 30 messages per 60 seconds per user
+async function messageRateLimiter(req: AuthRequest, res: Response, next: NextFunction) {
   const userId = req.user?.id;
   if (!userId) return next();
 
-  const now = Date.now();
-  const windowMs = 60 * 1000;
-  const maxMsgs = 30;
-
-  const record = messageRateMap.get(userId);
-  if (!record || now > record.resetTime) {
-    messageRateMap.set(userId, { count: 1, resetTime: now + windowMs });
-    return next();
-  }
-
-  if (record.count >= maxMsgs) {
+  const result = await redisService.consumeRateLimit("messages", userId, 30, 60 * 1000);
+  res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+  if (!result.allowed) {
     return res.status(429).json({
       type: "urn:problem:rate-limited",
       title: "Rate Limit Exceeded",
@@ -31,8 +23,6 @@ function messageRateLimiter(req: AuthRequest, res: Response, next: NextFunction)
       message: "Message rate limit exceeded. Please wait a moment before sending more messages.",
     });
   }
-
-  record.count += 1;
   next();
 }
 

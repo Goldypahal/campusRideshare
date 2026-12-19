@@ -60,7 +60,12 @@ export function ExternalRideSheet({
   const perPersonAmount = calculatorRiders > 0 && fareNum > 0 ? Math.ceil(fareNum / calculatorRiders) : 0;
 
   // Fetch enabled external providers
-  const { data: providersData, isLoading: isProvidersLoading } = useQuery<{
+  const {
+    data: providersData,
+    isLoading: isProvidersLoading,
+    isError: isProvidersError,
+    error: providersError,
+  } = useQuery<{
     providers: ExternalRideProviderInfo[];
     settings: { matchThreshold: number; soonMinutes: number };
   }>({
@@ -68,10 +73,6 @@ export function ExternalRideSheet({
     enabled: open && isAuthenticated(),
     queryFn: async () => {
       const res = await apiRequest("GET", "/api/external-rides/providers");
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || body.message || "Failed to load external ride providers");
-      }
       return res.json();
     },
   });
@@ -85,7 +86,6 @@ export function ExternalRideSheet({
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(textToCopy);
       } else {
-        // Fallback for non-secure contexts
         const textArea = document.createElement("textarea");
         textArea.value = textToCopy;
         document.body.appendChild(textArea);
@@ -99,7 +99,7 @@ export function ExternalRideSheet({
         description: "Pickup and drop-off text copied to clipboard to paste into external apps.",
       });
       setTimeout(() => setCopied(false), 2500);
-    } catch (err) {
+    } catch {
       toast({
         title: "Could not copy",
         description: "Please copy your pickup and drop-off manually.",
@@ -141,11 +141,6 @@ export function ExternalRideSheet({
         },
       });
 
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || body.message || `Request failed with status ${res.status}`);
-      }
-
       return res.json();
     },
     onSuccess: (data, variables) => {
@@ -158,19 +153,19 @@ export function ExternalRideSheet({
           variables.preOpenedWindow.location.href = data.url;
           try {
             variables.preOpenedWindow.opener = null;
-          } catch (e) {}
+          } catch {}
         } else {
           const opened = window.open(data.url, "_blank");
           if (opened) {
             try {
               opened.opener = null;
-            } catch (e) {}
+            } catch {}
           }
         }
       } else if (variables.preOpenedWindow) {
         try {
           variables.preOpenedWindow.close();
-        } catch (e) {}
+        } catch {}
       }
     },
     onError: (error: Error, variables) => {
@@ -178,7 +173,7 @@ export function ExternalRideSheet({
       if (variables?.preOpenedWindow) {
         try {
           variables.preOpenedWindow.close();
-        } catch (e) {}
+        } catch {}
       }
       toast({
         title: "Handoff failed",
@@ -205,9 +200,7 @@ export function ExternalRideSheet({
         data-testid="external-ride-sheet"
       >
         <SheetHeader className="text-left space-y-1">
-          <SheetTitle className="text-xl font-bold">
-            No campus ride fits? Book with another app
-          </SheetTitle>
+          <SheetTitle className="text-xl font-bold">No campus ride fits? Book with another app</SheetTitle>
           <SheetDescription className="text-sm text-muted-foreground">
             Continue your trip immediately using verified external ride services.
           </SheetDescription>
@@ -264,9 +257,9 @@ export function ExternalRideSheet({
             Safety Disclosure
           </div>
           <p className="leading-relaxed">
-            CampusRide's safety features (SOS alerts, live trip sharing, verified student community)
-            do <strong>not</strong> cover rides booked with outside companies. Please use the
-            provider's in-app safety tools and dial <strong>112</strong> for any emergency.
+            CampusRide's safety features (SOS alerts, live trip sharing, verified student community) do{" "}
+            <strong>not</strong> cover rides booked with outside companies. Please use the provider's in-app safety
+            tools and dial <strong>112</strong> for any emergency.
           </p>
         </div>
 
@@ -280,21 +273,27 @@ export function ExternalRideSheet({
             Privacy Disclosure
           </div>
           <p className="leading-relaxed">
-            Opening a ride provider's link sends your pickup and drop-off locations directly to their
-            service. CampusRide records only the provider name and timestamp for audit purposes.
+            Opening a ride provider's link sends your pickup and drop-off locations directly to their service.
+            CampusRide records only the provider name and timestamp for audit purposes.
           </p>
         </div>
 
         {/* Provider List */}
         <div className="space-y-3">
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            Available Providers
-          </h4>
+          <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Available Providers</h4>
 
-          {isProvidersLoading ? (
+          {!isAuthenticated() ? (
+            <div className="p-4 text-center border rounded-lg text-sm text-muted-foreground">
+              Please sign in to launch external ride handoffs.
+            </div>
+          ) : isProvidersLoading ? (
             <div className="py-6 flex items-center justify-center text-sm text-muted-foreground gap-2">
               <Loader2 className="w-4 h-4 animate-spin" />
               Loading available ride services...
+            </div>
+          ) : isProvidersError ? (
+            <div className="p-4 text-center border border-destructive/40 rounded-lg text-sm text-destructive">
+              {(providersError as Error)?.message || "Failed to load external ride providers."}
             </div>
           ) : providers.length === 0 ? (
             <div className="p-4 text-center border rounded-lg text-sm text-muted-foreground">
@@ -303,9 +302,7 @@ export function ExternalRideSheet({
           ) : (
             providers.map((p) => {
               const isPending = handoffMutation.isPending && activeProviderId === p.id;
-              const modeList = p.modes
-                .map((m) => m.charAt(0).toUpperCase() + m.slice(1))
-                .join(" · ");
+              const modeList = p.modes.map((m) => m.charAt(0).toUpperCase() + m.slice(1)).join(" · ");
 
               return (
                 <div
@@ -361,14 +358,13 @@ export function ExternalRideSheet({
             <span>Split the Fare Calculator</span>
           </div>
           <p className="text-[11px] text-muted-foreground leading-normal">
-            Purely local helper. Check the estimated fare in the cab app and enter it here to calculate each person's share.
+            Purely local helper. Check the estimated fare in the cab app and enter it here to calculate each person's
+            share.
           </p>
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="text-xs font-medium text-muted-foreground block mb-1">
-                Estimated Fare (₹)
-              </label>
+              <label className="text-xs font-medium text-muted-foreground block mb-1">Estimated Fare (₹)</label>
               <Input
                 type="number"
                 min="0"
@@ -381,9 +377,7 @@ export function ExternalRideSheet({
               />
             </div>
             <div>
-              <label className="text-xs font-medium text-muted-foreground block mb-1">
-                Riders
-              </label>
+              <label className="text-xs font-medium text-muted-foreground block mb-1">Riders</label>
               <Input
                 type="number"
                 min="1"

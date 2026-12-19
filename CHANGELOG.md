@@ -1,0 +1,7 @@
+# Changelog
+
+## 2026-12-19 — Production Engineering Upgrade (`WS0`–`WS14`)
+- **Security & Auth (`WS1`, `WS2`):** Migrated client tokens from `localStorage` to in-memory storage paired with `httpOnly` rotating refresh cookies (`sessions`), reuse family revocation, CSRF double-submit protection, `/forgot-password`/`/reset-password`, centralized RBAC (`rbac.service.ts`), and private T2/T3 verification workflows.
+- **Distributed Infrastructure (`WS3`, `WS4`):** Wired `ioredis` across auth/message/handoff rate limits, single-use `wsTickets`, multi-instance WebSocket Pub/Sub, responder presence, persistent `audit_events`, and production-safe `EmailService` with Resend retries.
+- **Safety, Geo & Payments (`WS5`, `WS6`, `WS7`):** Added 60s off-app SOS escalation timer, Twilio SMS/Voice/Proxy abstractions, responder duty rota, 4-digit hashed trip PIN, live trip GPS, expiring share-my-trip links, `campuses`/`places` PostGIS `geography` + GiST migrations, UTC `departure_at` backfill, RFC 5545 `rrule` recurring rides, cost-sharing caps, and balanced double-entry Razorpay financial ledger.
+- **ML, Privacy, Frontend, Observability & DevOps (`WS8`–`WS12`, `WS14`):** Added `demand_rf.pkl` + `trust_iforest.pkl` + drift metrics, DPDP consents, `/api/users/me/export`, re-authenticated account anonymization, under-18 gate, redacted JSON logging, Prometheus `/metrics`, OTel/Sentry hooks, `k6` load tests, route-split Vite SPA + `i18next` (`en`/`hi`/`pa`) + WCAG 2.2 AA, non-root Dockerfiles, Terraform HCL, CI/CD, and PostgreSQL backup/restore scripts.

@@ -14,7 +14,8 @@ export type EventType =
   | "SAFETY_INCIDENT_ACKNOWLEDGED"
   | "SAFETY_INCIDENT_RESOLVED"
   | "SAFETY_INCIDENT_ACCESSED"
-  | "EXTERNAL_RIDE_HANDOFF";
+  | "EXTERNAL_RIDE_HANDOFF"
+  | "ROLE_CHANGE";
 
 /**
  * Asynchronously log user telemetry events without blocking main request lifecycle
