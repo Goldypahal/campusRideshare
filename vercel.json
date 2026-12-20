@@ -1,18 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "services": {
-    "app": {
-      "root": ".",
-      "framework": "vite",
-      "installCommand": "npm ci",
-      "buildCommand": "npm run build:web",
-      "outputDirectory": "dist/public"
-    },
-    "ml_service": {
-      "root": "ml_service",
-      "framework": "fastapi"
-    }
-  },
+  "installCommand": "npm ci",
+  "buildCommand": "npm run build:web",
+  "outputDirectory": "dist/public",
   "rewrites": [
     {
       "source": "/api/(.*)",
@@ -20,9 +10,7 @@
     },
     {
       "source": "/(.*)",
-      "destination": {
-        "service": "app"
-      }
+      "destination": "/index.html"
     }
   ]
 }
