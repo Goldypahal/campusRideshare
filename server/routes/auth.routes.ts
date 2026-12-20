@@ -83,7 +83,7 @@ function getCookieOptions(httpOnly: boolean, maxAgeMs: number) {
   return {
     httpOnly,
     secure: env.NODE_ENV === "production" && env.COOKIE_SECURE,
-    sameSite: "lax" as const,
+    sameSite: env.COOKIE_SAME_SITE,
     path: "/",
     maxAge: maxAgeMs,
   };

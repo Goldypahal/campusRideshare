@@ -17,6 +17,32 @@ import { emitStructuredLog } from "./services/logger.service";
 initObservability();
 
 const app = express();
+
+// Optional CORS allowlist for split frontend/backend deployments (e.g., Vercel -> Render)
+if (env.CORS_ORIGINS) {
+  const allowedOrigins = new Set(
+    env.CORS_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean)
+  );
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, X-CSRF-Token, X-Requested-With"
+      );
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+}
+
 app.use(
   express.json({
     limit: "10mb",

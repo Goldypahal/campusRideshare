@@ -34,9 +34,11 @@ export function useWebSocket(onEvent: EventHandler) {
         return;
       }
 
+      const apiBase = ((import.meta.env.VITE_API_URL as string) || "/api").replace(/\/$/, "");
+      const ticketUrl = apiBase === "/api" ? "/api/auth/ws-ticket" : `${apiBase}/auth/ws-ticket`;
       let ticket: string | null = null;
       try {
-        const ticketRes = await fetch("/api/auth/ws-ticket", {
+        const ticketRes = await fetch(ticketUrl, {
           method: "POST",
           credentials: "include",
           headers: {
@@ -60,9 +62,12 @@ export function useWebSocket(onEvent: EventHandler) {
 
       if (!isMounted || !ticket || myEpoch !== connectEpochRef.current) return;
 
+      const wsBase = (import.meta.env.VITE_WS_URL as string | undefined)?.replace(/\/$/, "");
       const scheme = window.location.protocol === "https:" ? "wss" : "ws";
       const host = window.location.host;
-      const url = `${scheme}://${host}/ws?ticket=${encodeURIComponent(ticket)}`;
+      const url = wsBase
+        ? `${wsBase}/ws?ticket=${encodeURIComponent(ticket)}`
+        : `${scheme}://${host}/ws?ticket=${encodeURIComponent(ticket)}`;
 
       try {
         const ws = new WebSocket(url);

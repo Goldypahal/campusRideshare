@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: campusrideshare-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /readyz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "5000"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAME_SITE
+        value: lax
+      - key: ALLOWED_EMAIL_DOMAINS
+        value: edu,ac.in,edu.in
+      - key: MALWARE_SCAN_FAIL_CLOSED
+        value: "false"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: campusrideshare-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: campusrideshare-redis
+          property: connectionString
+      - key: SENTRY_DSN
+        sync: false
+      - key: VITE_SENTRY_DSN
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+
+  - type: redis
+    name: campusrideshare-redis
+    plan: free
+    maxmemoryPolicy: allkeys-lru
+    ipAllowList: []
+
+databases:
+  - name: campusrideshare-db
+    databaseName: campusride_db
+    user: campusride
+    plan: free

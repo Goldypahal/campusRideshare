@@ -18,6 +18,8 @@ const envSchema = z.object({
   ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(900), // 15 min max
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(30).default(14),
   COOKIE_SECURE: booleanFlag(false),
+  COOKIE_SAME_SITE: z.enum(["lax", "strict", "none"]).default("lax"),
+  CORS_ORIGINS: z.string().optional(),
   DATABASE_URL: z.string().optional(),
   REDIS_URL: z.string().optional(),
   ML_SERVICE_URL: z.string().default("http://127.0.0.1:8000"),
@@ -100,6 +102,8 @@ export function validateEnv(): Env {
         ACCESS_TOKEN_TTL_SECONDS: Number(process.env.ACCESS_TOKEN_TTL_SECONDS) || 900,
         REFRESH_TOKEN_TTL_DAYS: Number(process.env.REFRESH_TOKEN_TTL_DAYS) || 14,
         COOKIE_SECURE: process.env.COOKIE_SECURE === "true",
+        COOKIE_SAME_SITE: ((process.env.COOKIE_SAME_SITE as any) || "lax") as "lax" | "strict" | "none",
+        CORS_ORIGINS: process.env.CORS_ORIGINS,
         DATABASE_URL: process.env.DATABASE_URL,
         REDIS_URL: process.env.REDIS_URL,
         ML_SERVICE_URL: process.env.ML_SERVICE_URL || "http://127.0.0.1:8000",
