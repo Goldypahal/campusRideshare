@@ -34,7 +34,13 @@ export interface SmartMatchResult {
   breakdown: MatchBreakdown;
 }
 
-const PYTHON_ML_URL = process.env.ML_SERVICE_URL || process.env.PYTHON_ML_SERVICE_URL || "http://127.0.0.1:8000";
+function getMlServiceUrl(): string {
+  return (
+    process.env.ML_SERVICE_URL ||
+    process.env.PYTHON_ML_SERVICE_URL ||
+    "http://127.0.0.1:8000"
+  );
+}
 
 /**
  * Calculates multi-factor spatial & temporal match score between a user query and a ride/driver
@@ -226,7 +232,8 @@ export async function rankCandidateRidesML(
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 1200);
 
-    const res = await fetch(`${PYTHON_ML_URL}/predict/matches`, {
+    const mlEndpoint = new URL("predict/matches", `${getMlServiceUrl().replace(/\/+$/, "")}/`);
+    const res = await fetch(mlEndpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
