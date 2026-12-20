@@ -1,0 +1,16 @@
+# Exclude non-frontend directories from Vercel deployment
+ml_service/
+server/
+tests/
+infra/
+docs/
+deliverables/
+migrations/
+var/
+playwright-report/
+test-results/
+Dockerfile
+Dockerfile.ml
+docker-compose.yml
+render.yaml
+*.md
