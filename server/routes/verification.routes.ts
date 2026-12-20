@@ -2,6 +2,7 @@ import { Router, type Response, type NextFunction } from "express";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import net from "node:net";
 import { z } from "zod";
 import { authenticateToken, type AuthRequest } from "./auth.routes";
 import { requirePermission, hasPermission } from "../services/rbac.service";
@@ -40,37 +41,142 @@ function matchesMagicBytes(buf: Buffer, mimeType: string): boolean {
 
 const EICAR_SIGNATURE = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 
+function hasExecutableSignature(buf: Buffer): boolean {
+  if (buf.length < 2) return false;
+  // Windows PE / DOS MZ
+  if (buf[0] === 0x4d && buf[1] === 0x5a) return true;
+  // Linux ELF
+  if (buf.length >= 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return true;
+  // Mach-O 32/64-bit
+  if (buf.length >= 4) {
+    const magic = buf.readUInt32BE(0);
+    if (
+      magic === 0xfeedface ||
+      magic === 0xfeedfacf ||
+      magic === 0xcefaedfe ||
+      magic === 0xcffaedfe
+    ) {
+      return true;
+    }
+  }
+  // Script shebang
+  if (buf[0] === 0x23 && buf[1] === 0x21) return true;
+  return false;
+}
+
+export function scanWithClamAvTcp(
+  buf: Buffer,
+  host: string,
+  port: number,
+  timeoutMs = 10000
+): Promise<{ status: "clean" | "flagged" | "scanner_unavailable"; detail?: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: { status: "clean" | "flagged" | "scanner_unavailable"; detail?: string }) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(result);
+    };
+
+    const socket = net.createConnection({ host, port });
+    const chunks: Buffer[] = [];
+
+    socket.setTimeout(timeoutMs, () => {
+      finish({ status: "scanner_unavailable", detail: `ClamAV TCP timeout after ${timeoutMs}ms` });
+    });
+
+    socket.on("error", (err) => {
+      finish({ status: "scanner_unavailable", detail: `ClamAV TCP error: ${err.message}` });
+    });
+
+    socket.on("data", (data) => {
+      chunks.push(data);
+    });
+
+    socket.on("end", () => {
+      const response = Buffer.concat(chunks).toString("utf8").replace(/\0/g, "").trim();
+      if (/:\s*OK$/i.test(response)) {
+        finish({ status: "clean", detail: "ClamAV verified clean" });
+      } else if (/FOUND$/i.test(response)) {
+        finish({ status: "flagged", detail: `ClamAV detected malware: ${response}` });
+      } else {
+        finish({ status: "scanner_unavailable", detail: `Unexpected ClamAV response: ${response || "empty"}` });
+      }
+    });
+
+    socket.on("connect", () => {
+      socket.write("zINSTREAM\0");
+      const CHUNK_SIZE = 64 * 1024;
+      for (let offset = 0; offset < buf.length; offset += CHUNK_SIZE) {
+        const slice = buf.subarray(offset, offset + CHUNK_SIZE);
+        const lenBuf = Buffer.alloc(4);
+        lenBuf.writeUInt32BE(slice.length, 0);
+        socket.write(lenBuf);
+        socket.write(slice);
+      }
+      const terminator = Buffer.alloc(4, 0);
+      socket.write(terminator);
+    });
+  });
+}
+
 export async function scanDocumentBuffer(
   buf: Buffer
 ): Promise<{ status: "clean" | "flagged" | "scanner_unavailable"; detail?: string }> {
-  // Always detect standard EICAR malware test signature deterministically
+  // Always detect prohibited executable headers and EICAR test signature deterministically
+  if (hasExecutableSignature(buf)) {
+    return { status: "flagged", detail: "Executable binary signature rejected" };
+  }
   if (buf.toString("latin1").includes(EICAR_SIGNATURE)) {
     return { status: "flagged", detail: "EICAR test signature detected" };
   }
-  // If external ClamAV / scanner endpoint is configured, invoke it here; otherwise report honestly
-  if (process.env.MALWARE_SCANNER_WEBHOOK_URL) {
+
+  // Option A (recommended): Direct ClamAV TCP daemon (zINSTREAM)
+  const clamHost = process.env.CLAMAV_HOST ?? env.CLAMAV_HOST;
+  const clamPort = Number(process.env.CLAMAV_PORT ?? env.CLAMAV_PORT ?? 3310);
+  const clamTimeout = Number(process.env.CLAMAV_TIMEOUT_MS ?? env.CLAMAV_TIMEOUT_MS ?? 10000);
+  if (clamHost) {
+    return scanWithClamAvTcp(buf, clamHost, clamPort, clamTimeout);
+  }
+
+  // Option B: HTTP malware scanner adapter webhook
+  const webhookUrl = process.env.MALWARE_SCANNER_WEBHOOK_URL ?? env.MALWARE_SCANNER_WEBHOOK_URL;
+  if (webhookUrl) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5000);
+      const timeout = setTimeout(() => controller.abort(), clamTimeout);
       try {
-        const res = await fetch(process.env.MALWARE_SCANNER_WEBHOOK_URL, {
+        const res = await fetch(webhookUrl, {
           method: "POST",
           headers: { "Content-Type": "application/octet-stream" },
           body: new Uint8Array(buf),
           signal: controller.signal,
         });
         if (res.ok) {
-          const data = (await res.json().catch(() => ({}))) as { clean?: boolean };
-          return data.clean ? { status: "clean" } : { status: "flagged", detail: "Scanner flagged file" };
+          const data = (await res.json().catch(() => ({}))) as { clean?: boolean; detail?: string };
+          return data.clean
+            ? { status: "clean", detail: "HTTP scanner verified clean" }
+            : { status: "flagged", detail: data.detail || "HTTP scanner flagged file" };
         }
+        return { status: "scanner_unavailable", detail: `HTTP scanner returned ${res.status}` };
       } finally {
         clearTimeout(timeout);
       }
     } catch {
-      return { status: "scanner_unavailable", detail: "External scanner request failed" };
+      return { status: "scanner_unavailable", detail: "External HTTP scanner request failed" };
     }
   }
+
   return { status: "scanner_unavailable", detail: "No external AV daemon configured; binary signature check ran" };
+}
+
+function shouldFailClosedOnUnavailable(): boolean {
+  if (process.env.MALWARE_SCAN_FAIL_CLOSED === "true") return true;
+  if (process.env.MALWARE_SCAN_FAIL_CLOSED === "false") return false;
+  if (process.env.CLAMAV_HOST || env.CLAMAV_HOST) return true;
+  if (process.env.MALWARE_SCANNER_WEBHOOK_URL || env.MALWARE_SCANNER_WEBHOOK_URL) return true;
+  return env.MALWARE_SCAN_FAIL_CLOSED || env.NODE_ENV === "production";
 }
 
 function getSignedDownloadUrl(submissionId: string, actorId: string, ttlSeconds = 120): string {
@@ -175,6 +281,29 @@ router.post(
         });
         return next(new ValidationError("Uploaded document failed security/malware screening"));
       }
+      if (scan.status === "scanner_unavailable" && shouldFailClosedOnUnavailable()) {
+        await extendedStorage.createAuditEvent({
+          actorId: req.user!.id,
+          targetUserId: req.user!.id,
+          eventType: "VERIFICATION_SCAN_UNAVAILABLE",
+          resourceType: "verification_submission",
+          details: { filename: payload.filename, detail: scan.detail },
+          ipAddress: req.ip || null,
+        });
+        emitStructuredLog("WARN", "verification.scanner_unavailable_rejected", {
+          userId: req.user!.id,
+          filename: path.basename(payload.filename).slice(0, 150),
+          detail: scan.detail,
+        });
+        res.status(503).json({
+          error: {
+            code: "MALWARE_SCANNER_UNAVAILABLE",
+            message: "Malware scanning service is temporarily unavailable. Upload rejected (fail-closed policy).",
+          },
+          message: "Malware scanning service is temporarily unavailable. Upload rejected (fail-closed policy).",
+        });
+        return;
+      }
 
       const storageDir = path.resolve(process.cwd(), env.UPLOAD_STORAGE_DIR);
       fs.mkdirSync(storageDir, { recursive: true });
@@ -268,6 +397,10 @@ router.get(
       const submission = await extendedStorage.getVerificationSubmission(req.params.id);
       if (!submission) return next(new NotFoundError("Verification submission not found"));
 
+      if (shouldFailClosedOnUnavailable() && submission.malwareScanStatus !== "clean") {
+        return next(new ForbiddenError("Document is quarantined and cannot be downloaded until malware scan passes"));
+      }
+
       const isOwner = submission.userId === req.user!.id;
       const isReviewer = hasPermission(req.user!.role, "verification:review");
       if (!isOwner && !isReviewer) {
@@ -297,6 +430,10 @@ router.get(
 
       const submission = await extendedStorage.getVerificationSubmission(req.params.id);
       if (!submission) return next(new NotFoundError("Verification submission not found"));
+
+      if (shouldFailClosedOnUnavailable() && submission.malwareScanStatus !== "clean") {
+        return next(new ForbiddenError("Document is quarantined and cannot be downloaded until malware scan passes"));
+      }
 
       const actor = await storage.getUser(uid);
       if (!actor) return next(new ForbiddenError("Authorized actor not found"));
@@ -341,6 +478,10 @@ router.patch(
     try {
       const submission = await extendedStorage.getVerificationSubmission(req.params.id);
       if (!submission) return next(new NotFoundError("Verification submission not found"));
+
+      if (shouldFailClosedOnUnavailable() && submission.malwareScanStatus !== "clean") {
+        return next(new ForbiddenError("Document is quarantined and cannot be downloaded until malware scan passes"));
+      }
 
       const review = reviewVerificationSchema.parse(req.body);
       const purgeAt = new Date(Date.now() + env.DOCUMENT_RETENTION_DAYS * 24 * 60 * 60 * 1000);

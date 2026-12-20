@@ -6,7 +6,12 @@ import { runMigrations } from "./migrate";
 import { storage } from "./storage";
 import { env } from "./env";
 import { redisService } from "./services/redis.service";
-import { initObservability, observabilityMiddleware, metrics } from "./services/observability.service";
+import {
+  initObservability,
+  shutdownObservability,
+  observabilityMiddleware,
+  metrics,
+} from "./services/observability.service";
 import { emitStructuredLog } from "./services/logger.service";
 
 initObservability();
@@ -113,4 +118,22 @@ app.get("/api/health", healthHandler);
   server.listen(port, "0.0.0.0", () => {
     log(`🚀 CampusRideshare server running on port ${port} (${env.NODE_ENV})`);
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    emitStructuredLog("INFO", "server.shutdown_started", { signal });
+    server.close(async () => {
+      await Promise.allSettled([shutdownObservability(), redisService.close()]);
+      emitStructuredLog("INFO", "server.shutdown_complete", { signal });
+      process.exit(0);
+    });
+    setTimeout(() => {
+      process.exit(1);
+    }, 8000).unref();
+  };
+
+  process.once("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+  process.once("SIGINT", () => void gracefulShutdown("SIGINT"));
 })();

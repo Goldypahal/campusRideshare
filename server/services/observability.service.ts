@@ -1,7 +1,11 @@
 import type { Request, Response, NextFunction } from "express";
 import client from "prom-client";
 import * as Sentry from "@sentry/node";
-import { trace, SpanStatusCode } from "@opentelemetry/api";
+import { trace, SpanStatusCode, type Tracer } from "@opentelemetry/api";
+import { NodeTracerProvider, BatchSpanProcessor } from "@opentelemetry/sdk-trace-node";
+import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
+import { resourceFromAttributes } from "@opentelemetry/resources";
+import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
 import { randomUUID } from "node:crypto";
 import { env } from "../env";
 import { emitStructuredLog, requestContextStorage, sanitizeForLog } from "./logger.service";
@@ -53,6 +57,21 @@ export const metrics = {
 };
 
 let sentryInitialized = false;
+let otelInitialized = false;
+let tracerProvider: NodeTracerProvider | null = null;
+let activeTracer: Tracer | null = null;
+
+function resolveOtlpTracesUrl(endpoint: string): string {
+  const trimmed = endpoint.replace(/\/+$/, "");
+  return trimmed.endsWith("/v1/traces") ? trimmed : `${trimmed}/v1/traces`;
+}
+
+function getTracer(): Tracer {
+  if (!activeTracer) {
+    activeTracer = trace.getTracer(process.env.OTEL_SERVICE_NAME || "campusride-api", "1.0.0");
+  }
+  return activeTracer;
+}
 
 export function initObservability(): void {
   if (env.SENTRY_DSN && !sentryInitialized) {
@@ -78,6 +97,79 @@ export function initObservability(): void {
     sentryInitialized = true;
     emitStructuredLog("INFO", "observability.sentry_initialized", { environment: env.NODE_ENV });
   }
+
+  const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  if (otlpEndpoint && !otelInitialized) {
+    try {
+      const tracesUrl = resolveOtlpTracesUrl(otlpEndpoint);
+      const serviceName = process.env.OTEL_SERVICE_NAME || "campusride-api";
+      const exporter = new OTLPTraceExporter({
+        url: tracesUrl,
+        timeoutMillis: 3000,
+      });
+      const processor = new BatchSpanProcessor(exporter, {
+        scheduledDelayMillis: 1000,
+        exportTimeoutMillis: 3000,
+        maxExportBatchSize: 100,
+      });
+      tracerProvider = new NodeTracerProvider({
+        resource: resourceFromAttributes({
+          [ATTR_SERVICE_NAME]: serviceName,
+          "deployment.environment": env.NODE_ENV,
+        }),
+        spanProcessors: [processor],
+      });
+      tracerProvider.register();
+      // Re-bind tracer after NodeTracerProvider registration so spans export via OTLP
+      activeTracer = trace.getTracer(serviceName, "1.0.0");
+      otelInitialized = true;
+      emitStructuredLog("INFO", "observability.otel_initialized", {
+        serviceName,
+        tracesUrl,
+        environment: env.NODE_ENV,
+      });
+    } catch (err: any) {
+      emitStructuredLog("WARN", "observability.otel_init_failed", {
+        error: err?.message || "Unknown OpenTelemetry initialization error",
+      });
+    }
+  }
+}
+
+export async function shutdownObservability(): Promise<void> {
+  const tasks: Promise<unknown>[] = [];
+
+  if (tracerProvider) {
+    const provider = tracerProvider;
+    tracerProvider = null;
+    otelInitialized = false;
+    activeTracer = null;
+    tasks.push(
+      (async () => {
+        try {
+          await Promise.race([
+            provider.forceFlush().then(() => provider.shutdown()),
+            new Promise((resolve) => setTimeout(resolve, 4000)),
+          ]);
+        } catch (err: any) {
+          emitStructuredLog("WARN", "observability.otel_shutdown_failed", {
+            error: err?.message || "Failed to flush/shutdown OTel provider",
+          });
+        }
+      })()
+    );
+  }
+
+  if (sentryInitialized) {
+    sentryInitialized = false;
+    tasks.push(
+      Sentry.close(2000).catch(() => {
+        // Never block shutdown on external telemetry errors
+      })
+    );
+  }
+
+  await Promise.all(tasks);
 }
 
 export function captureServerException(err: unknown, context?: Record<string, unknown>): void {
@@ -91,8 +183,6 @@ export function captureServerException(err: unknown, context?: Record<string, un
   }
 }
 
-const tracer = trace.getTracer("campus-rideshare-api", "1.0.0");
-
 export function observabilityMiddleware(req: Request, res: Response, next: NextFunction): void {
   const requestId = (req.headers["x-request-id"] as string) || randomUUID();
   const incomingTraceParent = req.headers["traceparent"] as string | undefined;
@@ -103,11 +193,19 @@ export function observabilityMiddleware(req: Request, res: Response, next: NextF
   const startHr = process.hrtime.bigint();
 
   requestContextStorage.run({ requestId, traceId }, () => {
-    const span = tracer.startSpan(`${req.method} ${req.path}`);
+    const safePath = (req.path || "/").split("?")[0];
+    const span = getTracer().startSpan(`${req.method} ${safePath}`, {
+      attributes: {
+        "http.request.method": req.method,
+        "http.route": safePath,
+        "app.request_id": requestId,
+        "app.trace_id": traceId,
+      },
+    });
     res.on("finish", () => {
       const durationSec = Number(process.hrtime.bigint() - startHr) / 1e9;
       const durationMs = Math.round(durationSec * 1000);
-      const routeLabel = req.route?.path || req.path || "unknown";
+      const routeLabel = req.route?.path || safePath || "unknown";
       const statusLabel = String(res.statusCode);
 
       metrics.httpRequestsTotal.inc({ method: req.method, route: routeLabel, status_code: statusLabel });
@@ -116,6 +214,9 @@ export function observabilityMiddleware(req: Request, res: Response, next: NextF
         durationSec
       );
 
+      span.setAttribute("http.route", routeLabel);
+      span.setAttribute("http.response.status_code", res.statusCode);
+      span.setAttribute("http.server.duration_ms", durationMs);
       if (res.statusCode >= 500) {
         span.setStatus({ code: SpanStatusCode.ERROR });
       }

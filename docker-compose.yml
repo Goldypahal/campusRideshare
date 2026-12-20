@@ -61,10 +61,50 @@ services:
       timeout: 5s
       retries: 3
 
+  clamav:
+    image: clamav/clamav:stable
+    container_name: clamav
+    restart: unless-stopped
+    expose:
+      - "3310"
+    volumes:
+      - clamav_data:/var/lib/clamav
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.167.0
+    container_name: otel-collector
+    restart: unless-stopped
+    volumes:
+      - ./infra/observability/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "127.0.0.1:1888:1888"   # pprof extension
+      - "127.0.0.1:8888:8888"   # Prometheus metrics exposed by the Collector
+      - "127.0.0.1:8889:8889"   # Prometheus exporter metrics
+      - "127.0.0.1:13133:13133" # health_check extension
+      - "127.0.0.1:4317:4317"   # OTLP gRPC receiver
+      - "127.0.0.1:4318:4318"   # OTLP HTTP receiver
+      - "127.0.0.1:55679:55679" # zpages extension
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
   app:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        VITE_SENTRY_DSN: ${VITE_SENTRY_DSN:-}
     container_name: campusride-api
     restart: unless-stopped
     depends_on:
@@ -73,6 +113,8 @@ services:
       redis:
         condition: service_healthy
       ml-service:
+        condition: service_started
+      clamav:
         condition: service_started
     ports:
       - "${PORT:-5000}:5000"
@@ -87,6 +129,16 @@ services:
       JWT_SECRET: "${JWT_SECRET:?Error_JWT_SECRET_must_be_explicitly_set_in_env}"
       ALLOWED_EMAIL_DOMAINS: edu,ac.in,edu.in
       E2E_EMAIL_SINK_FILE: ${E2E_EMAIL_SINK_FILE:-}
+      CLAMAV_HOST: ${CLAMAV_HOST:-clamav}
+      CLAMAV_PORT: ${CLAMAV_PORT:-3310}
+      MALWARE_SCAN_FAIL_CLOSED: ${MALWARE_SCAN_FAIL_CLOSED:-true}
+      MALWARE_SCANNER_WEBHOOK_URL: ${MALWARE_SCANNER_WEBHOOK_URL:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+      TWILIO_PROXY_SERVICE_SID: ${TWILIO_PROXY_SERVICE_SID:-}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
     deploy:
       resources:
         limits:
@@ -101,3 +153,4 @@ volumes:
   postgres_data:
   redis_data:
   private_uploads:
+  clamav_data:

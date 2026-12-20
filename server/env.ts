@@ -46,6 +46,11 @@ const envSchema = z.object({
   UPLOAD_STORAGE_DIR: z.string().default("./var/private_uploads"),
   MAX_DOCUMENT_BYTES: z.coerce.number().int().min(1024).default(5 * 1024 * 1024),
   DOCUMENT_RETENTION_DAYS: z.coerce.number().int().min(1).default(14),
+  CLAMAV_HOST: z.string().optional(),
+  CLAMAV_PORT: z.coerce.number().int().min(1).max(65535).default(3310),
+  CLAMAV_TIMEOUT_MS: z.coerce.number().int().min(500).max(30000).default(10000),
+  MALWARE_SCANNER_WEBHOOK_URL: z.string().optional(),
+  MALWARE_SCAN_FAIL_CLOSED: booleanFlag(process.env.NODE_ENV === "production"),
   MIN_ELIGIBLE_AGE: z.coerce.number().int().min(16).max(25).default(18),
   COOKIE_SIGNING_SECRET: z.string().optional(),
 
@@ -115,6 +120,13 @@ export function validateEnv(): Env {
         UPLOAD_STORAGE_DIR: process.env.UPLOAD_STORAGE_DIR || "./var/private_uploads",
         MAX_DOCUMENT_BYTES: Number(process.env.MAX_DOCUMENT_BYTES) || 5 * 1024 * 1024,
         DOCUMENT_RETENTION_DAYS: Number(process.env.DOCUMENT_RETENTION_DAYS) || 14,
+        CLAMAV_HOST: process.env.CLAMAV_HOST,
+        CLAMAV_PORT: Number(process.env.CLAMAV_PORT) || 3310,
+        CLAMAV_TIMEOUT_MS: Number(process.env.CLAMAV_TIMEOUT_MS) || 10000,
+        MALWARE_SCANNER_WEBHOOK_URL: process.env.MALWARE_SCANNER_WEBHOOK_URL,
+        MALWARE_SCAN_FAIL_CLOSED:
+          process.env.MALWARE_SCAN_FAIL_CLOSED === "true" ||
+          (process.env.MALWARE_SCAN_FAIL_CLOSED !== "false" && process.env.NODE_ENV === "production"),
         MIN_ELIGIBLE_AGE: Number(process.env.MIN_ELIGIBLE_AGE) || 18,
         COOKIE_SIGNING_SECRET: process.env.COOKIE_SIGNING_SECRET,
         FUEL_COST_PER_KM_INR: Number(process.env.FUEL_COST_PER_KM_INR) || 10,
