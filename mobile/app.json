@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "CampusRideshare",
+    "slug": "campus-rideshare",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "scheme": "campusrideshare",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "edu.campusrideshare.app",
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "CampusRideshare uses your location during active trips for live safety tracking and pickup coordination.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "CampusRideshare shares your trip location only while an active ride is in progress.",
+        "NSCameraUsageDescription": "CampusRideshare uses the camera to capture student ID or driver licence photos for verification.",
+        "NSPhotoLibraryUsageDescription": "CampusRideshare lets you select verification document photos from your library."
+      }
+    },
+    "android": {
+      "package": "edu.campusrideshare.app",
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "CAMERA",
+        "READ_EXTERNAL_STORAGE",
+        "CALL_PHONE"
+      ]
+    },
+    "plugins": [
+      "expo-secure-store",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Allow CampusRideshare to share your live location during active trips for safety."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow CampusRideshare to upload Student ID or Driver Licence documents for verification.",
+          "cameraPermission": "Allow CampusRideshare to photograph verification documents."
+        }
+      ],
+      "expo-document-picker",
+      "expo-asset"
+    ],
+    "extra": {
+      "apiUrl": "http://10.0.2.2:5000",
+      "wsUrl": "ws://10.0.2.2:5000"
+    }
+  }
+}

@@ -311,11 +311,13 @@ router.post("/register", authRateLimiter, async (req: Request, res: Response, ne
       role: "student",
     });
 
+    const isMobileClient = req.headers["x-client-type"] === "mobile";
     res.status(201).json({
       user: { ...user, isAdult, ageAssuranceStatus, role: "student", password: undefined },
       token: sessionBundle.accessToken,
       expiresInSeconds: env.ACCESS_TOKEN_TTL_SECONDS,
       csrfToken: sessionBundle.csrfToken,
+      ...(isMobileClient ? { refreshToken: sessionBundle.refreshToken } : {}),
       verification: {
         sent: true,
         expiresAt,
@@ -455,11 +457,13 @@ router.post("/login", authRateLimiter, async (req: Request, res: Response, next:
       role: user.role || "student",
     });
 
+    const isMobileClient = req.headers["x-client-type"] === "mobile";
     res.json({
       user: { ...user, password: undefined },
       token: sessionBundle.accessToken,
       expiresInSeconds: env.ACCESS_TOKEN_TTL_SECONDS,
       csrfToken: sessionBundle.csrfToken,
+      ...(isMobileClient ? { refreshToken: sessionBundle.refreshToken } : {}),
     });
   } catch (error: any) {
     next(error);
@@ -561,11 +565,13 @@ router.post("/refresh", authRateLimiter, async (req: Request, res: Response, nex
       session.tokenFamilyId
     );
 
+    const isMobileClient = req.headers["x-client-type"] === "mobile";
     res.json({
       user: { ...user, password: undefined },
       token: nextBundle.accessToken,
       expiresInSeconds: env.ACCESS_TOKEN_TTL_SECONDS,
       csrfToken: nextBundle.csrfToken,
+      ...(isMobileClient ? { refreshToken: nextBundle.refreshToken } : {}),
     });
   } catch (error: any) {
     next(error);
